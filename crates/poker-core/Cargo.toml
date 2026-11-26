@@ -1,0 +1,10 @@
+[package]
+name = "poker-core"
+description = "Cards, a fast 7-card hand evaluator, the 169 preflop hand classes and preflop equity."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+rayon.workspace = true

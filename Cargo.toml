@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/poker-core",
+    "crates/preflop",
+    "crates/solver-wasm",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+repository = "https://github.com/BeastNoah/gto-poker"
+
+[workspace.dependencies]
+poker-core = { path = "crates/poker-core" }
+preflop = { path = "crates/preflop" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# Tests touch the evaluator millions of times; keep them reasonably fast.
+[profile.test]
+opt-level = 2

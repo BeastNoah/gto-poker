@@ -1,0 +1,10 @@
+[package]
+name = "preflop"
+description = "Heads-up preflop game trees and a Discounted CFR solver over the 169 hand classes."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+poker-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

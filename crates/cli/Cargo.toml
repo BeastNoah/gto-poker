@@ -1,0 +1,14 @@
+[package]
+name = "gto-cli"
+description = "Command-line front end: run solves, benchmark, inspect equities."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gto"
+path = "src/main.rs"
+
+[dependencies]
+poker-core.workspace = true
+preflop.workspace = true
+serde_json.workspace = true
