@@ -1,19 +1,19 @@
-import type { HandClassInfo, NodeView, Snapshot } from '../types';
+import type { HandClassInfo, NodeInfo } from '../types';
 import { actionFrequencies, fmtPct, rangeCombos } from '../model';
 
 interface Props {
-  snap: Snapshot;
-  node: NodeView;
+  node: NodeInfo;
+  names: string[];
   classes: HandClassInfo[];
   colors: string[];
   onNavigate: (id: number) => void;
 }
 
 /** The acting player's options at this node: overall frequency and a way in. */
-export function ActionBar({ snap, node, classes, colors, onNavigate }: Props) {
+export function ActionBar({ node, names, classes, colors, onNavigate }: Props) {
   const freqs = actionFrequencies(node, classes);
   const p = node.player ?? 0;
-  const combos = rangeCombos(node, p, classes);
+  const combos = rangeCombos(node.reach[p], classes);
   return (
     <div className="actions">
       <div className="actions__mix" aria-hidden="true">
@@ -31,8 +31,8 @@ export function ActionBar({ snap, node, classes, colors, onNavigate }: Props) {
       </div>
       <p className="actions__note">
         {combos > 1325.5
-          ? `${snap.players[p]} still has every hand. Cell height shows how much of each hand is in the range.`
-          : `${snap.players[p]} is here with ${combos.toFixed(1)} of 1326 combos (${fmtPct(combos / 1326)} of hands). Cell height shows how much of each hand is in the range.`}
+          ? `${names[p]} still has every hand. Cell height shows how much of each hand is in the range.`
+          : `${names[p]} is here with ${combos.toFixed(1)} of 1326 combos (${fmtPct(combos / 1326)} of hands). Cell height shows how much of each hand is in the range.`}
       </p>
     </div>
   );

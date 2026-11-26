@@ -1,93 +1,131 @@
 /// <reference lib="webworker" />
 // Runs the Rust solver (compiled to WebAssembly) off the main thread.
 
-import init, { PreflopSession, preset_configs, hand_classes, equity_table, pair_weights } from './wasm/solver.js';
-import type { WorkerIn, WorkerOut } from './types';
+import init, {
+  TableSession,
+  default_config,
+  options,
+  position_names,
+  hand_classes,
+  equity_table,
+  pair_weights,
+} from './wasm/solver.js';
+import type { TableConfig, WorkerIn, WorkerOut } from './types';
 
 const post = (msg: WorkerOut) => (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg);
-
-let stopRequested = false;
-let running = false;
-let pending: Extract<WorkerIn, { type: 'solve' }> | null = null;
-
 const ready = init();
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
+/** The newest session answers node queries; older solve loops notice and exit. */
+let session: TableSession | null = null;
+let token = 0;
+let stopRequested = false;
 
 function sendStatic() {
+  const opts = JSON.parse(options()) as { table_sizes: number[]; stack_depths: number[] };
+  const defaults: Record<string, TableConfig> = {};
+  const names: Record<string, string[]> = {};
+  for (const seats of opts.table_sizes) {
+    names[seats] = JSON.parse(position_names(seats));
+    for (const stack of opts.stack_depths) defaults[`${seats}-${stack}`] = JSON.parse(default_config(seats, stack));
+  }
   post({
     type: 'ready',
-    presets: JSON.parse(preset_configs()),
     classes: JSON.parse(hand_classes()),
     equity: equity_table(),
     weights: pair_weights(),
+    tableSizes: opts.table_sizes,
+    stackDepths: opts.stack_depths,
+    defaults,
+    names,
   });
 }
 
-const tick = () => new Promise<void>((r) => setTimeout(r, 0));
-
 async function solve(job: Extract<WorkerIn, { type: 'solve' }>) {
-  running = true;
+  const mine = ++token;
   stopRequested = false;
-  let session: PreflopSession | null = null;
+  let s: TableSession;
   try {
-    session = new PreflopSession(JSON.stringify(job.config));
-    const start = performance.now();
-    let chunk = 10;
-    let lastSnapshot = 0;
-    let reason: 'converged' | 'max_iterations' | 'stopped' = 'max_iterations';
-    while (session.iteration() < job.maxIterations) {
-      const t0 = performance.now();
-      session.run(Math.min(chunk, job.maxIterations - session.iteration()));
-      // Aim for ~60 ms of work between progress updates.
-      const dt = performance.now() - t0;
-      chunk = Math.max(5, Math.min(2000, Math.round((chunk * 60) / Math.max(dt, 1))));
-
-      const mbb = session.exploitability();
-      const startPot = job.config.blinds[0] + job.config.blinds[1] + job.config.dead_money;
-      const pct = mbb / 1000 / startPot * 100;
-      post({ type: 'progress', progress: { iteration: session.iteration(), mbb, pct, elapsedMs: performance.now() - start } });
-
-      if (pct <= job.targetPct) {
-        reason = 'converged';
-        break;
-      }
-      if (performance.now() - lastSnapshot > 450) {
-        post({ type: 'snapshot', json: session.snapshot(), final: false });
-        lastSnapshot = performance.now();
-      }
-      await tick();
-      if (stopRequested) {
-        reason = 'stopped';
-        break;
-      }
-      if (pending) break;
-    }
-    post({ type: 'snapshot', json: session.snapshot(), final: true });
-    post({ type: 'done', reason: pending ? 'stopped' : reason });
+    s = new TableSession(JSON.stringify(job.config));
   } catch (e) {
     post({ type: 'error', message: e instanceof Error ? e.message : String(e) });
-  } finally {
-    session?.free();
-    running = false;
+    return;
   }
-  if (pending) {
-    const next = pending;
-    pending = null;
-    await solve(next);
+  const previous = session;
+  session = s;
+  previous?.free();
+  post({ type: 'tree', decisions: s.num_decisions(), seats: job.config.seats });
+
+  const start = performance.now();
+  const startPot = job.config.small_blind + job.config.big_blind + job.config.ante * job.config.seats;
+  let chunk = 2;
+  let mbb = Infinity;
+  let pct = Infinity;
+  let lastCheck = -Infinity;
+  let checkCost = 0;
+  let reason: 'converged' | 'max_iterations' | 'stopped' = 'max_iterations';
+
+  while (s.iteration() < job.maxIterations) {
+    const t0 = performance.now();
+    s.run(Math.min(chunk, job.maxIterations - s.iteration()));
+    const dt = performance.now() - t0;
+    // Aim for ~120 ms of solving between progress updates.
+    chunk = Math.max(1, Math.min(500, Math.round((chunk * 120) / Math.max(dt, 1))));
+
+    // Measuring exploitability costs about two iterations; keep it under ~20% of the time.
+    const now = performance.now();
+    if (now - lastCheck > Math.max(600, checkCost * 5)) {
+      const c0 = performance.now();
+      const e = JSON.parse(s.exploitability());
+      checkCost = performance.now() - c0;
+      lastCheck = performance.now();
+      mbb = e.mbb_per_hand;
+      pct = (mbb / 1000 / startPot) * 100;
+    }
+    post({ type: 'progress', progress: { iteration: s.iteration(), mbb, pct, elapsedMs: performance.now() - start } });
+    if (pct <= job.targetPct) {
+      reason = 'converged';
+      break;
+    }
+    await tick();
+    if (mine !== token) return; // a newer solve took over
+    if (stopRequested) {
+      reason = 'stopped';
+      break;
+    }
+  }
+  if (mine === token) {
+    const e = JSON.parse(s.exploitability());
+    post({
+      type: 'progress',
+      progress: { iteration: s.iteration(), mbb: e.mbb_per_hand, pct: (e.mbb_per_hand / 1000 / startPot) * 100, elapsedMs: performance.now() - start },
+    });
+    post({ type: 'done', reason });
   }
 }
 
 self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
   await ready;
   const msg = ev.data;
-  if (msg.type === 'init') {
-    sendStatic();
-  } else if (msg.type === 'stop') {
-    stopRequested = true;
-  } else if (msg.type === 'solve') {
-    if (running) {
-      pending = msg;
-    } else {
-      void solve(msg);
+  try {
+    switch (msg.type) {
+      case 'init':
+        sendStatic();
+        break;
+      case 'solve':
+        void solve(msg);
+        break;
+      case 'stop':
+        stopRequested = true;
+        break;
+      case 'node':
+        if (session) post({ type: 'node', req: msg.req, json: session.node(msg.id) });
+        break;
+      case 'jump':
+        if (session) post({ type: 'jump', req: msg.req, id: session.jump(msg.from, msg.seat) });
+        break;
     }
+  } catch (e) {
+    post({ type: 'error', message: e instanceof Error ? e.message : String(e) });
   }
 };

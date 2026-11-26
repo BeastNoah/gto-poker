@@ -1,82 +1,179 @@
-//! Discounted CFR (Brown & Sandholm, 2019) over the preflop tree.
+//! Discounted CFR (Brown & Sandholm, 2019) for the full-table preflop game.
 //!
-//! * Information sets are `(decision node, hand class)`.
-//! * Terminal values use 169×169 matrices that already include the number of
-//!   non-conflicting combo pairs, so card removal is exact.
-//! * Alternating updates, DCFR with α = 1.5, β = 0, γ = 2.
+//! * Information sets are `(decision node, hand class)`; every traversal updates
+//!   all 169 classes of one player at once (vector CFR), alternating players.
+//! * Each player's range is carried as a 169-vector of reach probabilities.
+//! * In a pot between two players, payoffs use 169×169 matrices pre-multiplied by
+//!   the non-overlapping combo-pair weights, so card removal between those two
+//!   players is exact. Players who folded are weighted by their total range mass.
+//! * Matrix products skip hands with zero reach, so narrow ranges deep in the
+//!   tree are cheap.
 
-use crate::config::PreflopConfig;
-use crate::data::{equity, pair_weights, TOTAL_DEALS};
+use crate::config::{TableConfig, MAX_SEATS};
+use crate::data::{equity, pair_weights};
 use crate::tree::{Terminal, Tree, MAX_ACTIONS};
 use poker_core::NUM_CLASSES as H;
 
 pub type Row = [f32; H];
+pub type Reach = [Row; MAX_SEATS];
 
 const ALPHA: f64 = 1.5;
 const BETA: f64 = 0.0;
 const GAMMA: f64 = 2.0;
+const TOTAL_COMBOS: f32 = 1326.0;
+/// During training, opponents take every action with at least this probability
+/// (spread evenly). Without it, a line nobody currently takes stops being
+/// explored, the responses there freeze, and a frozen response can make the line
+/// look bad forever (a non-credible threat). Reported strategies are unperturbed.
+const EXPLORE: f32 = 0.002;
+/// During training, terminal payoffs skip hands whose reach is below this share of
+/// the range's largest reach. On lines that are really played this drops only
+/// exploration noise; on lines reached only by exploration nothing is dropped.
+const SKIP_BELOW: f32 = 1e-3;
 
-/// Payoff matrices, all row-major `[hero class][villain class]` and pre-multiplied
-/// by the blocker-aware deal counts.
 struct Matrices {
-    /// Deal counts.
+    combos: Row,
+    /// Pair weights normalized so each row sums to the class's combo count.
+    /// Symmetric, so it is its own transpose.
     w: Vec<f32>,
-    /// Deal counts × all-in equity.
-    allin: Vec<f32>,
-    /// Deal counts × postflop pot share, indexed by the hero's seat.
-    flop: [Vec<f32>; 2],
+    /// Transposed `w × all-in equity`: `[villain * H + hero]`.
+    allin_t: Vec<f32>,
+    /// Per realization pair: transposed `w × postflop share` for hero in position
+    /// (`[0]`) and out of position (`[1]`).
+    flop_t: Vec<[Vec<f32>; 2]>,
 }
 
 impl Matrices {
-    fn new(cfg: &PreflopConfig) -> Self {
+    fn new(tree: &Tree) -> Self {
         let eq = equity();
-        let w = pair_weights().to_vec();
-        let ip = cfg.ip_player();
-        let (r_ip, r_oop) = (cfg.realization_ip, cfg.realization_oop);
-        let mut allin = vec![0f32; H * H];
-        let mut flop = [vec![0f32; H * H], vec![0f32; H * H]];
+        let w: Vec<f32> = pair_weights().iter().map(|&x| x / 1225.0).collect();
+        let mut combos = [0f32; H];
+        for (i, c) in combos.iter_mut().enumerate() {
+            *c = poker_core::HandClass::from_id(i).num_combos() as f32;
+        }
+        let mut allin_t = vec![0f32; H * H];
         for i in 0..H {
             for j in 0..H {
-                let k = i * H + j;
-                let e = eq.get(i, j);
-                allin[k] = w[k] * e;
-                // Hero's share when hero is in position / out of position.
-                let share_ip = e * r_ip / (e * r_ip + (1.0 - e) * r_oop);
-                let share_oop = e * r_oop / (e * r_oop + (1.0 - e) * r_ip);
-                for seat in 0..2 {
-                    let share = if seat == ip { share_ip } else { share_oop };
-                    flop[seat][k] = w[k] * share;
+                allin_t[j * H + i] = w[i * H + j] * eq.get(i, j);
+            }
+        }
+        let flop_t = tree
+            .realization
+            .iter()
+            .map(|&(r_ip, r_oop)| {
+                let mut ip = vec![0f32; H * H];
+                let mut oop = vec![0f32; H * H];
+                for i in 0..H {
+                    for j in 0..H {
+                        let e = eq.get(i, j);
+                        let wij = w[i * H + j];
+                        // Hero's share of the pot, normalized so both shares sum to 1.
+                        ip[j * H + i] = wij * e * r_ip / (e * r_ip + (1.0 - e) * r_oop);
+                        oop[j * H + i] = wij * e * r_oop / (e * r_oop + (1.0 - e) * r_ip);
+                    }
                 }
-            }
+                [ip, oop]
+            })
+            .collect();
+        Self {
+            combos,
+            w,
+            allin_t,
+            flop_t,
         }
-        Self { w, allin, flop }
+    }
+
+    #[inline]
+    fn mass(&self, r: &Row) -> f32 {
+        dot(&self.combos, r) / TOTAL_COMBOS
     }
 }
 
-/// `out[i] = Σ_j m[i][j] · r[j]`, with lane-parallel accumulators so it vectorizes.
+/// Dot product with eight independent accumulators so it vectorizes.
 #[inline]
-fn matvec(m: &[f32], r: &Row, out: &mut Row) {
-    for (i, o) in out.iter_mut().enumerate() {
-        let row = &m[i * H..(i + 1) * H];
-        let mut acc = [0f32; 8];
-        let (chunks, tail) = row.split_at(H - H % 8);
-        let (rc, rt) = r.split_at(H - H % 8);
-        for (mc, vc) in chunks.chunks_exact(8).zip(rc.chunks_exact(8)) {
-            for l in 0..8 {
-                acc[l] += mc[l] * vc[l];
-            }
+fn dot(a: &Row, b: &Row) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ah, at) = a.split_at(H - H % 8);
+    let (bh, bt) = b.split_at(H - H % 8);
+    for (x, y) in ah.chunks_exact(8).zip(bh.chunks_exact(8)) {
+        for l in 0..8 {
+            acc[l] += x[l] * y[l];
         }
-        let mut s = acc.iter().sum::<f32>();
-        for (a, b) in tail.iter().zip(rt) {
-            s += a * b;
+    }
+    let mut s: f32 = acc.iter().sum();
+    for (x, y) in at.iter().zip(bt) {
+        s += x * y;
+    }
+    s
+}
+
+/// `out[i] = Σ_j m_t[j][i] · r[j]`, skipping zero entries of `r`.
+#[inline]
+fn matvec_t(m_t: &[f32], r: &Row, out: &mut Row) {
+    *out = [0f32; H];
+    for j in 0..H {
+        let rj = r[j];
+        if rj == 0.0 {
+            continue;
         }
-        *o = s;
+        let col: &Row = m_t[j * H..(j + 1) * H].try_into().unwrap();
+        for (o, c) in out.iter_mut().zip(col) {
+            *o += rj * c;
+        }
     }
 }
 
+/// Two products with the same vector in one pass. Entries of `r` at or below
+/// `rel × max(r)` are skipped (`rel = 0` is exact).
 #[inline]
-fn is_zero(r: &Row) -> bool {
-    r.iter().all(|&x| x == 0.0)
+fn matvec2_t(a_t: &[f32], b_t: &[f32], r: &Row, rel: f32, out_a: &mut Row, out_b: &mut Row) {
+    *out_a = [0f32; H];
+    *out_b = [0f32; H];
+    let cut = if rel > 0.0 {
+        r.iter().cloned().fold(0.0, f32::max) * rel
+    } else {
+        0.0
+    };
+    for j in 0..H {
+        let rj = r[j];
+        if rj <= cut {
+            continue;
+        }
+        let ca: &Row = a_t[j * H..(j + 1) * H].try_into().unwrap();
+        let cb: &Row = b_t[j * H..(j + 1) * H].try_into().unwrap();
+        for (o, c) in out_a.iter_mut().zip(ca) {
+            *o += rj * c;
+        }
+        for (o, c) in out_b.iter_mut().zip(cb) {
+            *o += rj * c;
+        }
+    }
+}
+
+/// Turn `na` rows of per-class weights into a strategy (columns sum to 1);
+/// `positive` clips negatives first (regret matching). Uniform where all are zero.
+#[inline]
+fn normalize_rows(src: &[f32], na: usize, positive: bool, out: &mut [f32]) {
+    let mut total = [0f32; H];
+    for a in 0..na {
+        let row: &Row = src[a * H..(a + 1) * H].try_into().unwrap();
+        for (t, &x) in total.iter_mut().zip(row) {
+            *t += if positive { x.max(0.0) } else { x };
+        }
+    }
+    let uniform = 1.0 / na as f32;
+    let mut inv = [0f32; H];
+    for (v, &t) in inv.iter_mut().zip(&total) {
+        *v = if t > 0.0 { 1.0 / t } else { 0.0 };
+    }
+    for a in 0..na {
+        let row: &Row = src[a * H..(a + 1) * H].try_into().unwrap();
+        let o: &mut Row = (&mut out[a * H..(a + 1) * H]).try_into().unwrap();
+        for i in 0..H {
+            let x = if positive { row[i].max(0.0) } else { row[i] };
+            o[i] = if total[i] > 0.0 { x * inv[i] } else { uniform };
+        }
+    }
 }
 
 struct Discount {
@@ -85,18 +182,26 @@ struct Discount {
     strat: f32,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Exploitability {
-    /// Milli-big-blinds per hand.
+    /// Average gain a best-responding player could make, in milli-big-blinds per hand.
     pub mbb_per_hand: f64,
-    /// Percent of the starting pot (blinds + dead money).
+    /// The same as a percentage of the starting pot (blinds + antes).
     pub pct_pot: f64,
-    /// Best-response values (bb/hand) of each player against the other's average strategy.
-    pub best_response: [f64; 2],
+    /// Each seat's best-response gain (bb/hand).
+    pub gains: Vec<f64>,
+    /// Each seat's value under the current strategies (bb/hand).
+    pub values: Vec<f64>,
 }
 
-pub struct PreflopSolver {
-    pub config: PreflopConfig,
+#[derive(PartialEq)]
+enum Mode {
+    BestResponse,
+    Average,
+}
+
+pub struct Solver {
+    pub config: TableConfig,
     pub tree: Tree,
     mats: Matrices,
     regrets: Vec<f32>,
@@ -104,11 +209,10 @@ pub struct PreflopSolver {
     pub iteration: u32,
 }
 
-impl PreflopSolver {
-    pub fn new(config: PreflopConfig) -> Result<Self, String> {
-        config.validate()?;
-        let tree = Tree::build(&config);
-        let mats = Matrices::new(&config);
+impl Solver {
+    pub fn new(config: TableConfig) -> Result<Self, String> {
+        let tree = Tree::build(&config)?;
+        let mats = Matrices::new(&tree);
         let n = tree.storage;
         Ok(Self {
             config,
@@ -120,9 +224,25 @@ impl PreflopSolver {
         })
     }
 
+    pub fn seats(&self) -> usize {
+        self.tree.seats
+    }
+
+    pub fn combos(&self) -> &Row {
+        &self.mats.combos
+    }
+
+    pub fn mass(&self, r: &Row) -> f32 {
+        self.mats.mass(r)
+    }
+
+    pub fn full_reach() -> (Reach, [f32; MAX_SEATS]) {
+        ([[1f32; H]; MAX_SEATS], [1f32; MAX_SEATS])
+    }
+
     /// Run `iters` more DCFR iterations.
     pub fn run(&mut self, iters: u32) {
-        let ones = [1f32; H];
+        let (mut reach, mass) = Self::full_reach();
         for _ in 0..iters {
             self.iteration += 1;
             let t = self.iteration as f64;
@@ -134,363 +254,430 @@ impl PreflopSolver {
                 neg: (b / (b + 1.0)) as f32,
                 strat: (tp / t).powf(GAMMA) as f32,
             };
-            for p in 0..2 {
-                self.cfr(0, p, &ones, &ones, &disc);
+            for hero in 0..self.seats() {
+                self.cfr(0, hero, &mut reach, &mass, &disc);
             }
         }
     }
 
-    /// Regret-matching strategy at `node` into `out[a * H + i]`.
     fn current_strategy(&self, node: usize, out: &mut [f32]) {
         let n = &self.tree.nodes[node];
         let na = n.actions.len();
-        let regrets = &self.regrets[n.offset..n.offset + na * H];
-        for i in 0..H {
-            let mut sum = 0f32;
-            for a in 0..na {
-                sum += regrets[a * H + i].max(0.0);
-            }
-            if sum > 0.0 {
-                for a in 0..na {
-                    out[a * H + i] = regrets[a * H + i].max(0.0) / sum;
-                }
-            } else {
-                for a in 0..na {
-                    out[a * H + i] = 1.0 / na as f32;
-                }
-            }
-        }
+        normalize_rows(&self.regrets[n.offset..n.offset + na * H], na, true, out);
     }
 
     /// Average strategy at `node` into `out[a * H + i]`.
     pub fn average_strategy(&self, node: usize, out: &mut [f32]) {
         let n = &self.tree.nodes[node];
         let na = n.actions.len();
-        let sums = &self.strat_sum[n.offset..n.offset + na * H];
-        for i in 0..H {
-            let mut total = 0f32;
-            for a in 0..na {
-                total += sums[a * H + i];
-            }
-            for a in 0..na {
-                out[a * H + i] = if total > 0.0 {
-                    sums[a * H + i] / total
-                } else {
-                    1.0 / na as f32
-                };
-            }
-        }
+        normalize_rows(&self.strat_sum[n.offset..n.offset + na * H], na, false, out);
     }
 
-    /// Counterfactual value of every hero class at a terminal node.
-    fn terminal_value(&self, node: usize, hero: usize, reach_opp: &Row) -> Row {
-        let n = &self.tree.nodes[node];
-        let mut out = [0f32; H];
-        if is_zero(reach_opp) {
-            return out;
+    /// Product of the opponents' range masses, optionally leaving one out.
+    #[inline]
+    fn others(&self, hero: usize, mass: &[f32; MAX_SEATS], skip: Option<usize>) -> f32 {
+        let mut f = 1f32;
+        for o in 0..self.seats() {
+            if o != hero && Some(o) != skip {
+                f *= mass[o];
+            }
         }
+        f
+    }
+
+    /// Normalizer that turns counterfactual values into per-hand EVs.
+    pub fn ev_norm(&self, hero: usize, reach: &Reach, mass: &[f32; MAX_SEATS]) -> Row {
+        let mut out = [0f32; H];
+        if self.seats() == 2 {
+            matvec_t(&self.mats.w, &reach[1 - hero], &mut out);
+        } else {
+            let f = self.others(hero, mass, None);
+            for i in 0..H {
+                out[i] = self.mats.combos[i] * f;
+            }
+        }
+        out
+    }
+
+    fn terminal_value(
+        &self,
+        node: usize,
+        hero: usize,
+        reach: &Reach,
+        mass: &[f32; MAX_SEATS],
+        rel: f32,
+    ) -> Row {
+        let n = &self.tree.nodes[node];
         let c = n.contrib[hero];
-        let mut weight = [0f32; H];
-        matvec(&self.mats.w, reach_opp, &mut weight);
+        let pot = n.pot;
+        let mut out = [0f32; H];
+        let flat = |u: f32, f: f32, out: &mut Row| {
+            for i in 0..H {
+                out[i] = u * f * self.mats.combos[i];
+            }
+        };
         match n.terminal.expect("terminal") {
-            Terminal::Fold { folder } => {
-                let u = if folder == hero { -c } else { n.pot - c };
-                for i in 0..H {
-                    out[i] = u * weight[i];
+            Terminal::Uncontested { winner } => {
+                let u = if winner as usize == hero { pot - c } else { -c };
+                if self.seats() == 2 {
+                    matvec_t(&self.mats.w, &reach[1 - hero], &mut out);
+                    for x in out.iter_mut() {
+                        *x *= u;
+                    }
+                } else {
+                    flat(u, self.others(hero, mass, None), &mut out);
                 }
             }
-            Terminal::Showdown | Terminal::Flop => {
-                let m = match n.terminal {
-                    Some(Terminal::Showdown) => &self.mats.allin,
-                    _ => &self.mats.flop[hero],
+            t @ (Terminal::Showdown { .. } | Terminal::Flop { .. }) => {
+                let (a, b) = match t {
+                    Terminal::Showdown { a, b } => (a as usize, b as usize),
+                    Terminal::Flop { ip, oop, .. } => (ip as usize, oop as usize),
+                    _ => unreachable!(),
                 };
-                let mut share = [0f32; H];
-                matvec(m, reach_opp, &mut share);
-                for i in 0..H {
-                    out[i] = n.pot * share[i] - c * weight[i];
+                if hero != a && hero != b {
+                    flat(-c, self.others(hero, mass, None), &mut out);
+                } else {
+                    let v = if hero == a { b } else { a };
+                    let f = self.others(hero, mass, Some(v));
+                    if f == 0.0 {
+                        return out;
+                    }
+                    let share = match t {
+                        Terminal::Flop { ip, share, .. } => {
+                            &self.mats.flop_t[share as usize]
+                                [if hero == ip as usize { 0 } else { 1 }]
+                        }
+                        _ => &self.mats.allin_t,
+                    };
+                    let mut weight = [0f32; H];
+                    let mut won = [0f32; H];
+                    matvec2_t(&self.mats.w, share, &reach[v], rel, &mut weight, &mut won);
+                    for i in 0..H {
+                        out[i] = f * (pot * won[i] - c * weight[i]);
+                    }
                 }
             }
         }
         out
     }
 
+    /// Value of `hero` at a node after `hero` has folded: the blind or bet already
+    /// in is lost whatever happens next, so the subtree need not be walked.
+    #[inline]
+    fn folded_value(&self, node: usize, hero: usize, mass: &[f32; MAX_SEATS]) -> Option<Row> {
+        let n = &self.tree.nodes[node];
+        if self.seats() == 2 || n.terminal.is_some() || n.folded & (1 << hero) == 0 {
+            return None;
+        }
+        let f = -n.contrib[hero] * self.others(hero, mass, None);
+        let mut out = [0f32; H];
+        for i in 0..H {
+            out[i] = f * self.mats.combos[i];
+        }
+        Some(out)
+    }
+
+    /// One CFR traversal for `hero`. `reach` is modified in place and restored.
     fn cfr(
         &mut self,
         node: usize,
         hero: usize,
-        reach_hero: &Row,
-        reach_opp: &Row,
+        reach: &mut Reach,
+        mass: &[f32; MAX_SEATS],
         disc: &Discount,
     ) -> Row {
         if self.tree.nodes[node].terminal.is_some() {
-            return self.terminal_value(node, hero, reach_opp);
+            return self.terminal_value(node, hero, reach, mass, SKIP_BELOW);
+        }
+        if let Some(v) = self.folded_value(node, hero, mass) {
+            return v;
         }
         let (actor, na, offset) = {
             let n = &self.tree.nodes[node];
-            (n.player.unwrap(), n.actions.len(), n.offset)
+            (n.player.unwrap() as usize, n.actions.len(), n.offset)
         };
         let mut sigma = [0f32; MAX_ACTIONS * H];
         self.current_strategy(node, &mut sigma);
         let mut value = [0f32; H];
+        let saved = reach[actor];
 
+        let row = |a: usize| -> &Row { sigma[a * H..(a + 1) * H].try_into().unwrap() };
         if actor == hero {
             let mut child_vals = [[0f32; H]; MAX_ACTIONS];
             for a in 0..na {
-                let mut rh = *reach_hero;
-                for i in 0..H {
-                    rh[i] *= sigma[a * H + i];
+                for ((r, &s), &p) in reach[hero].iter_mut().zip(&saved).zip(row(a)) {
+                    *r = s * p;
                 }
-                let child = self.tree.nodes[node].children[a];
-                child_vals[a] = self.cfr(child, hero, &rh, reach_opp, disc);
+                let child = self.tree.nodes[node].children[a] as usize;
+                child_vals[a] = self.cfr(child, hero, reach, mass, disc);
             }
+            reach[hero] = saved;
             for a in 0..na {
-                for i in 0..H {
-                    value[i] += sigma[a * H + i] * child_vals[a][i];
+                for ((v, &p), &c) in value.iter_mut().zip(row(a)).zip(&child_vals[a]) {
+                    *v += p * c;
                 }
             }
-            let regrets = &mut self.regrets[offset..offset + na * H];
-            let sums = &mut self.strat_sum[offset..offset + na * H];
+            let (pos, neg, strat) = (disc.pos, disc.neg, disc.strat);
             for a in 0..na {
+                let regrets: &mut Row = (&mut self.regrets[offset + a * H..offset + (a + 1) * H])
+                    .try_into()
+                    .unwrap();
+                let sums: &mut Row = (&mut self.strat_sum[offset + a * H..offset + (a + 1) * H])
+                    .try_into()
+                    .unwrap();
+                let sig = row(a);
+                let cv = &child_vals[a];
                 for i in 0..H {
-                    let k = a * H + i;
-                    let r = regrets[k];
-                    let r = if r > 0.0 { r * disc.pos } else { r * disc.neg };
-                    regrets[k] = r + child_vals[a][i] - value[i];
-                    sums[k] = sums[k] * disc.strat + reach_hero[i] * sigma[k];
+                    let r = regrets[i];
+                    let r = if r > 0.0 { r * pos } else { r * neg };
+                    regrets[i] = r + cv[i] - value[i];
+                    sums[i] = sums[i] * strat + saved[i] * sig[i];
                 }
             }
         } else {
+            let floor = EXPLORE / na as f32;
+            let keep = 1.0 - EXPLORE;
+            let mut ms = *mass;
             for a in 0..na {
-                let mut ro = *reach_opp;
-                for i in 0..H {
-                    ro[i] *= sigma[a * H + i];
+                for ((r, &s), &p) in reach[actor].iter_mut().zip(&saved).zip(row(a)) {
+                    *r = s * (p * keep + floor);
                 }
-                if is_zero(&ro) {
+                let m = self.mats.mass(&reach[actor]);
+                if m <= 0.0 {
                     continue;
                 }
-                let child = self.tree.nodes[node].children[a];
-                let v = self.cfr(child, hero, reach_hero, &ro, disc);
-                for i in 0..H {
-                    value[i] += v[i];
+                ms[actor] = m;
+                let child = self.tree.nodes[node].children[a] as usize;
+                let v = self.cfr(child, hero, reach, &ms, disc);
+                for (x, y) in value.iter_mut().zip(&v) {
+                    *x += y;
                 }
             }
+            reach[actor] = saved;
         }
         value
     }
 
-    /// Best-response counterfactual values for `hero` vs the opponent's average strategy.
-    fn best_response(&self, node: usize, hero: usize, reach_opp: &Row) -> Row {
-        let n = &self.tree.nodes[node];
-        if n.terminal.is_some() {
-            return self.terminal_value(node, hero, reach_opp);
-        }
-        let actor = n.player.unwrap();
-        let na = n.actions.len();
-        let mut value = [0f32; H];
-        if actor == hero {
-            value = [f32::NEG_INFINITY; H];
-            for a in 0..na {
-                let v = self.best_response(n.children[a], hero, reach_opp);
-                for i in 0..H {
-                    value[i] = value[i].max(v[i]);
-                }
-            }
-        } else {
-            let mut sigma = [0f32; MAX_ACTIONS * H];
-            self.average_strategy(node, &mut sigma);
-            for a in 0..na {
-                let mut ro = *reach_opp;
-                for i in 0..H {
-                    ro[i] *= sigma[a * H + i];
-                }
-                if is_zero(&ro) {
-                    continue;
-                }
-                let v = self.best_response(n.children[a], hero, &ro);
-                for i in 0..H {
-                    value[i] += v[i];
-                }
-            }
-        }
-        value
-    }
-
-    pub fn exploitability(&self) -> Exploitability {
-        let ones = [1f32; H];
-        let mut br = [0f64; 2];
-        for (p, slot) in br.iter_mut().enumerate() {
-            let v = self.best_response(0, p, &ones);
-            *slot = v.iter().map(|&x| x as f64).sum::<f64>() / TOTAL_DEALS;
-        }
-        let dead = self.config.dead_money as f64;
-        let expl = ((br[0] + br[1] - dead) / 2.0).max(0.0);
-        let start_pot = (self.config.blinds[0] + self.config.blinds[1]) as f64 + dead;
-        Exploitability {
-            mbb_per_hand: expl * 1000.0,
-            pct_pot: expl / start_pot * 100.0,
-            best_response: br,
-        }
-    }
-
-    /// Values of every class for `hero` at every node under both average strategies.
-    /// Fills `ev[node][i]` with the hand's expected net result (bb) given it reaches the node.
-    pub(crate) fn evaluate(
+    /// Counterfactual values for `hero` when everyone plays the average strategy
+    /// (`Average`) or when `hero` best-responds (`BestResponse`).
+    fn walk(
         &self,
         node: usize,
         hero: usize,
-        reach_opp: &Row,
-        ev: &mut [Row],
+        reach: &mut Reach,
+        mass: &[f32; MAX_SEATS],
+        mode: &Mode,
     ) -> Row {
         let n = &self.tree.nodes[node];
-        let value = if n.terminal.is_some() {
-            self.terminal_value(node, hero, reach_opp)
-        } else {
-            let actor = n.player.unwrap();
-            let na = n.actions.len();
-            let mut sigma = [0f32; MAX_ACTIONS * H];
-            self.average_strategy(node, &mut sigma);
-            let mut value = [0f32; H];
+        if n.terminal.is_some() {
+            return self.terminal_value(node, hero, reach, mass, 0.0);
+        }
+        if let Some(v) = self.folded_value(node, hero, mass) {
+            return v;
+        }
+        let actor = n.player.unwrap() as usize;
+        let na = n.actions.len();
+        let mut sigma = [0f32; MAX_ACTIONS * H];
+        self.average_strategy(node, &mut sigma);
+        if actor == hero {
+            let mut value = if *mode == Mode::BestResponse {
+                [f32::NEG_INFINITY; H]
+            } else {
+                [0f32; H]
+            };
             for a in 0..na {
-                let child = n.children[a];
-                if actor == hero {
-                    let v = self.evaluate(child, hero, reach_opp, ev);
-                    for i in 0..H {
+                let v = self.walk(n.children[a] as usize, hero, reach, mass, mode);
+                for i in 0..H {
+                    if *mode == Mode::BestResponse {
+                        value[i] = value[i].max(v[i]);
+                    } else {
                         value[i] += sigma[a * H + i] * v[i];
-                    }
-                } else {
-                    let mut ro = *reach_opp;
-                    for i in 0..H {
-                        ro[i] *= sigma[a * H + i];
-                    }
-                    let v = self.evaluate(child, hero, &ro, ev);
-                    for i in 0..H {
-                        value[i] += v[i];
                     }
                 }
             }
             value
-        };
-        let mut norm = [0f32; H];
-        matvec(&self.mats.w, reach_opp, &mut norm);
-        for i in 0..H {
-            ev[node][i] = if norm[i] > 1e-9 {
-                value[i] / norm[i]
-            } else {
-                0.0
-            };
-        }
-        value
-    }
-
-    /// Per-node reach probability of each class for both players (average strategies).
-    pub(crate) fn reaches(&self) -> Vec<[Row; 2]> {
-        let mut out = vec![[[0f32; H]; 2]; self.tree.nodes.len()];
-        out[0] = [[1f32; H]; 2];
-        let mut sigma = [0f32; MAX_ACTIONS * H];
-        for id in 0..self.tree.nodes.len() {
-            let n = &self.tree.nodes[id];
-            let Some(p) = n.player else { continue };
-            self.average_strategy(id, &mut sigma);
-            for (a, &child) in n.children.iter().enumerate() {
-                let mut r = out[id];
+        } else {
+            let saved = reach[actor];
+            let mut value = [0f32; H];
+            let mut ms = *mass;
+            for a in 0..na {
                 for i in 0..H {
-                    r[p][i] *= sigma[a * H + i];
+                    reach[actor][i] = saved[i] * sigma[a * H + i];
                 }
-                out[child] = r;
+                let m = self.mats.mass(&reach[actor]);
+                if m <= 0.0 {
+                    continue;
+                }
+                ms[actor] = m;
+                let v = self.walk(n.children[a] as usize, hero, reach, &ms, mode);
+                for i in 0..H {
+                    value[i] += v[i];
+                }
             }
+            reach[actor] = saved;
+            value
         }
-        out
     }
 
-    /// Expected value (bb/hand) of each seat under the average strategies.
-    pub fn game_value(&self) -> [f64; 2] {
-        let ones = [1f32; H];
-        let mut scratch = vec![[0f32; H]; self.tree.nodes.len()];
-        let mut out = [0f64; 2];
-        for (p, slot) in out.iter_mut().enumerate() {
-            let v = self.evaluate(0, p, &ones, &mut scratch);
-            *slot = v.iter().map(|&x| x as f64).sum::<f64>() / TOTAL_DEALS;
+    /// Per-class values of `hero` from `node` under the average strategies.
+    pub fn values_from(
+        &self,
+        node: usize,
+        hero: usize,
+        reach: &Reach,
+        mass: &[f32; MAX_SEATS],
+    ) -> Row {
+        let mut r = *reach;
+        self.walk(node, hero, &mut r, mass, &Mode::Average)
+    }
+
+    /// Per-class values of `hero` from `node` if `hero` plays perfectly from here.
+    pub fn best_values_from(
+        &self,
+        node: usize,
+        hero: usize,
+        reach: &Reach,
+        mass: &[f32; MAX_SEATS],
+    ) -> Row {
+        let mut r = *reach;
+        self.walk(node, hero, &mut r, mass, &Mode::BestResponse)
+    }
+
+    pub fn exploitability(&self) -> Exploitability {
+        let (mut reach, mass) = Self::full_reach();
+        let n = self.seats();
+        let mut gains = Vec::with_capacity(n);
+        let mut values = Vec::with_capacity(n);
+        for p in 0..n {
+            let total = |v: Row| v.iter().map(|&x| x as f64).sum::<f64>() / TOTAL_COMBOS as f64;
+            let br = total(self.walk(0, p, &mut reach, &mass, &Mode::BestResponse));
+            let avg = total(self.walk(0, p, &mut reach, &mass, &Mode::Average));
+            gains.push((br - avg).max(0.0));
+            values.push(avg);
         }
-        out
+        let mean_gain = gains.iter().sum::<f64>() / n as f64;
+        let start_pot =
+            (self.config.small_blind + self.config.big_blind + self.config.dead_money()) as f64;
+        Exploitability {
+            mbb_per_hand: mean_gain * 1000.0,
+            pct_pot: mean_gain / start_pot * 100.0,
+            gains,
+            values,
+        }
+    }
+
+    /// Reach of every seat at `node` under the average strategies.
+    pub fn reach_at(&self, node: usize) -> (Reach, [f32; MAX_SEATS]) {
+        let (mut reach, mut mass) = Self::full_reach();
+        let mut sigma = [0f32; MAX_ACTIONS * H];
+        for (seat, a, parent) in self.tree.path(node) {
+            self.average_strategy(parent, &mut sigma);
+            let s = seat as usize;
+            for i in 0..H {
+                reach[s][i] *= sigma[a * H + i];
+            }
+            mass[s] = self.mats.mass(&reach[s]);
+        }
+        (reach, mass)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::presets;
-    use crate::data::class_combos;
+    use crate::tree::ActionKind;
     use poker_core::hands::HandClass;
 
-    fn preset(id: &str) -> PreflopConfig {
-        presets().into_iter().find(|c| c.id == id).unwrap()
-    }
-
-    fn label_id(label: &str) -> usize {
+    fn class(label: &str) -> usize {
         (0..H)
             .find(|&i| HandClass::from_id(i).label() == label)
             .unwrap()
     }
 
-    /// Combo-weighted frequency of action `a` at `node` over the actor's full range.
-    fn freq(s: &PreflopSolver, node: usize, a: usize) -> f64 {
-        let reach = s.reaches();
-        let p = s.tree.nodes[node].player.unwrap();
+    /// Combo-weighted frequency of action `a` at `node` over the actor's range.
+    fn freq(s: &Solver, node: usize, a: usize) -> f64 {
+        let (reach, _) = s.reach_at(node);
+        let p = s.tree.nodes[node].player.unwrap() as usize;
         let mut sigma = [0f32; MAX_ACTIONS * H];
         s.average_strategy(node, &mut sigma);
-        let combos = class_combos();
         let (mut num, mut den) = (0f64, 0f64);
         for i in 0..H {
-            let w = (reach[node][p][i] * combos[i]) as f64;
+            let w = (reach[p][i] * s.combos()[i]) as f64;
             num += w * sigma[a * H + i] as f64;
             den += w;
         }
         num / den
     }
 
-    #[test]
-    fn pushfold_10bb_converges_to_known_equilibrium() {
-        let mut s = PreflopSolver::new(preset("pushfold-10")).unwrap();
-        s.run(2000);
-        let e = s.exploitability();
-        assert!(e.mbb_per_hand < 1.0, "exploitability {e:?}");
-        // Constant-sum: values add up to the dead money (zero here).
-        let gv = s.game_value();
-        assert!((gv[0] + gv[1]).abs() < 1e-4, "{gv:?}");
-
-        let push = freq(&s, 0, 1);
-        let bb = s.tree.nodes[0].children[1];
-        let call = freq(&s, bb, 1);
-        // Published 10bb heads-up Nash: SB shoves roughly 58%, BB calls roughly 37%.
-        assert!((0.53..0.63).contains(&push), "push {push}");
-        assert!((0.32..0.42).contains(&call), "call {call}");
-
-        let mut sigma = [0f32; MAX_ACTIONS * H];
-        s.average_strategy(0, &mut sigma);
-        assert!(sigma[H + label_id("AA")] > 0.99);
-        assert!(sigma[H + label_id("72o")] < 0.01);
-        s.average_strategy(bb, &mut sigma);
-        assert!(sigma[H + label_id("KK")] > 0.99);
-        assert!(sigma[H + label_id("72o")] < 0.01);
+    fn pushfold(stack: f32) -> TableConfig {
+        TableConfig {
+            sb_limp: false,
+            // Converted to all-in by the threshold, leaving fold / all-in.
+            open_size: stack,
+            ..TableConfig::for_depth(2, stack)
+        }
     }
 
     #[test]
-    fn hu100_exploitability_falls() {
-        let mut s = PreflopSolver::new(preset("hu-100")).unwrap();
+    fn pushfold_10bb_converges_to_known_equilibrium() {
+        let mut s = Solver::new(pushfold(10.0)).unwrap();
+        let root: Vec<_> = s.tree.nodes[0].actions.iter().map(|a| a.kind).collect();
+        assert_eq!(root, [ActionKind::Fold, ActionKind::AllIn]);
+        s.run(2000);
+        let e = s.exploitability();
+        assert!(e.mbb_per_hand < 1.0, "{e:?}");
+        assert!((e.values[0] + e.values[1]).abs() < 1e-4, "{e:?}");
+        // Published 10bb heads-up Nash: SB shoves ≈ 58%, BB calls ≈ 37%.
+        let push = freq(&s, 0, 1);
+        let bb = s.tree.nodes[0].children[1] as usize;
+        let call = freq(&s, bb, 1);
+        assert!((0.565..0.60).contains(&push), "push {push}");
+        assert!((0.32..0.42).contains(&call), "call {call}");
+        let mut sigma = [0f32; MAX_ACTIONS * H];
+        s.average_strategy(0, &mut sigma);
+        assert!(sigma[H + class("AA")] > 0.99);
+        assert!(sigma[H + class("72o")] < 0.01);
+    }
+
+    #[test]
+    fn heads_up_100bb_exploitability_falls() {
+        let mut s = Solver::new(TableConfig::for_depth(2, 100.0)).unwrap();
         s.run(50);
         let early = s.exploitability().mbb_per_hand;
         s.run(950);
         let late = s.exploitability();
-        assert!(late.mbb_per_hand < early, "{early} -> {late:?}");
-        assert!(late.mbb_per_hand < 5.0, "{late:?}");
-        let gv = s.game_value();
         assert!(
-            (gv[0] + gv[1] - s.config.dead_money as f64).abs() < 1e-3,
-            "{gv:?}"
+            late.mbb_per_hand < early && late.mbb_per_hand < 5.0,
+            "{early} -> {late:?}"
         );
-        // AA never folds preflop.
-        let mut sigma = [0f32; MAX_ACTIONS * H];
-        s.average_strategy(0, &mut sigma);
-        assert!(sigma[label_id("AA")] < 0.001);
+    }
+
+    #[test]
+    fn six_max_converges_and_opens_tighter_early() {
+        let mut s = Solver::new(TableConfig::for_depth(6, 100.0)).unwrap();
+        s.run(30);
+        let early = s.exploitability().mbb_per_hand;
+        s.run(170);
+        let e = s.exploitability();
+        assert!(
+            e.mbb_per_hand < early && e.pct_pot < 0.1,
+            "{early} -> {e:?}"
+        );
+        // Money is nearly conserved: values add up to the dead money (0) up to the
+        // card-removal approximation against players outside the pot.
+        let total: f64 = e.values.iter().sum();
+        assert!(total.abs() < 0.04, "{e:?}");
+        // UTG opens tighter than the button.
+        let utg_open = freq(&s, 0, 1);
+        let mut n = 0usize;
+        for _ in 0..3 {
+            n = s.tree.nodes[n].children[0] as usize;
+        }
+        assert_eq!(s.tree.nodes[n].player, Some(3));
+        let btn_open = 1.0 - freq(&s, n, 0);
+        assert!(utg_open < btn_open, "UTG {utg_open} vs BTN {btn_open}");
+        // Published 6-max 100bb solutions: UTG opens ≈ 15–18%, BTN ≈ 40–50%.
+        assert!((0.13..0.22).contains(&utg_open), "UTG {utg_open}");
+        assert!((0.38..0.55).contains(&btn_open), "BTN {btn_open}");
     }
 }

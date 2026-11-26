@@ -22,9 +22,6 @@ pub fn pair_weights() -> &'static [f32] {
     })
 }
 
-/// Total number of ordered (hero combo, villain combo) deals: 1326 × 1225.
-pub const TOTAL_DEALS: f64 = 1_624_350.0;
-
 /// Combo count per class (6 / 4 / 12).
 pub fn class_combos() -> &'static [f32; NUM_CLASSES] {
     static C: OnceLock<[f32; NUM_CLASSES]> = OnceLock::new();

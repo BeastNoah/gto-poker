@@ -1,38 +1,35 @@
-import type { Snapshot } from '../types';
-import { pathTo } from '../model';
+import type { NodeInfo } from '../types';
 
 interface Props {
-  snap: Snapshot;
-  current: number;
+  node: NodeInfo;
+  names: string[];
   onNavigate: (id: number) => void;
 }
 
-/** The action line so far. Each step is a real sequence, so it reads left to right. */
-export function Breadcrumbs({ snap, current, onNavigate }: Props) {
-  const path = pathTo(snap, current);
+/** The action line so far, without the folds (the table shows those).
+ *  Each step opens the decision where that action was taken. */
+export function Breadcrumbs({ node, names, onNavigate }: Props) {
+  const steps = node.path.filter((s) => s.kind !== 'fold');
   return (
     <nav className="crumbs" aria-label="Action line">
       <ol>
         <li>
-          <button type="button" className={current === 0 ? 'is-current' : ''} onClick={() => onNavigate(0)}>
-            Deal
+          <button type="button" className={node.id === 0 ? 'is-current' : ''} onClick={() => onNavigate(0)}>
+            Start
           </button>
         </li>
-        {path.map(({ node, action }, k) => {
-          const n = snap.nodes[node];
-          const child = n.actions[action].child;
-          return (
-            <li key={k}>
-              <button
-                type="button"
-                className={child === current ? 'is-current' : ''}
-                onClick={() => onNavigate(child)}
-              >
-                <span className="crumbs__who">{snap.players[n.player ?? 0]}</span> {n.actions[action].label}
-              </button>
-            </li>
-          );
-        })}
+        {steps.map((s, k) => (
+          <li key={k}>
+            <button type="button" onClick={() => onNavigate(s.node)}>
+              <span className="crumbs__who">{names[s.seat]}</span> {s.label}
+            </button>
+          </li>
+        ))}
+        {node.player !== null && node.id !== 0 && (
+          <li>
+            <span className="crumbs__now">{names[node.player]} to act</span>
+          </li>
+        )}
       </ol>
     </nav>
   );

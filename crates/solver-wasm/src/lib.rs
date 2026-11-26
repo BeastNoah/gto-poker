@@ -1,22 +1,25 @@
 //! Browser bindings. The web UI runs these inside a Web Worker.
 
 use poker_core::hands::{all_classes, Shape};
-use preflop::{presets, PreflopConfig, PreflopSolver, Snapshot};
+use preflop::{Solver, TableConfig, STACK_DEPTHS, TABLE_SIZES};
 use wasm_bindgen::prelude::*;
 
-#[wasm_bindgen]
-pub struct PreflopSession {
-    solver: PreflopSolver,
+fn js_err(e: impl std::fmt::Display) -> JsError {
+    JsError::new(&e.to_string())
 }
 
 #[wasm_bindgen]
-impl PreflopSession {
-    /// Create a session from a JSON-encoded `PreflopConfig`.
+pub struct TableSession {
+    solver: Solver,
+}
+
+#[wasm_bindgen]
+impl TableSession {
+    /// Create a session from a JSON-encoded `TableConfig`.
     #[wasm_bindgen(constructor)]
-    pub fn new(config_json: &str) -> Result<PreflopSession, JsError> {
-        let cfg: PreflopConfig =
-            serde_json::from_str(config_json).map_err(|e| JsError::new(&e.to_string()))?;
-        let solver = PreflopSolver::new(cfg).map_err(|e| JsError::new(&e))?;
+    pub fn new(config_json: &str) -> Result<TableSession, JsError> {
+        let cfg: TableConfig = serde_json::from_str(config_json).map_err(js_err)?;
+        let solver = Solver::new(cfg).map_err(js_err)?;
         Ok(Self { solver })
     }
 
@@ -29,25 +32,48 @@ impl PreflopSession {
         self.solver.iteration
     }
 
-    /// Exploitability in milli-big-blinds per hand.
-    pub fn exploitability(&self) -> f64 {
-        self.solver.exploitability().mbb_per_hand
+    /// Exploitability report as JSON (`mbb_per_hand`, `pct_pot`, per-seat gains and values).
+    pub fn exploitability(&self) -> String {
+        serde_json::to_string(&self.solver.exploitability()).unwrap()
     }
 
-    pub fn num_decision_nodes(&self) -> usize {
+    pub fn num_decisions(&self) -> usize {
         self.solver.tree.num_decisions()
     }
 
-    /// Full snapshot (tree, strategies, reach, EVs) as JSON.
-    pub fn snapshot(&self) -> String {
-        Snapshot::capture(&self.solver).to_json()
+    /// One node: actions, the actor's strategy, every seat's range, EVs, the line so far.
+    pub fn node(&self, id: usize) -> Result<String, JsError> {
+        if id >= self.solver.tree.nodes.len() {
+            return Err(js_err("no such node"));
+        }
+        Ok(serde_json::to_string(&self.solver.node_info(id)).unwrap())
+    }
+
+    /// Where `seat` next decides from `from`, folding everyone in between; -1 if nowhere.
+    pub fn jump(&self, from: usize, seat: usize) -> i32 {
+        self.solver
+            .jump_to_seat(from, seat)
+            .map(|n| n as i32)
+            .unwrap_or(-1)
     }
 }
 
-/// Built-in scenarios as a JSON array of `PreflopConfig`.
+/// Default sizes for a table size and stack depth, as JSON `TableConfig`.
 #[wasm_bindgen]
-pub fn preset_configs() -> String {
-    serde_json::to_string(&presets()).unwrap()
+pub fn default_config(seats: usize, stack: f32) -> String {
+    serde_json::to_string(&TableConfig::for_depth(seats, stack)).unwrap()
+}
+
+/// Position names for a table size.
+#[wasm_bindgen]
+pub fn position_names(seats: usize) -> String {
+    serde_json::to_string(&TableConfig::for_depth(seats, 100.0).position_names()).unwrap()
+}
+
+/// Offered table sizes and stack depths.
+#[wasm_bindgen]
+pub fn options() -> String {
+    serde_json::json!({ "table_sizes": TABLE_SIZES, "stack_depths": STACK_DEPTHS }).to_string()
 }
 
 /// Static info about the 169 classes: `[{label, combos, shape}]` in grid order.

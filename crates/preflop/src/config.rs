@@ -1,187 +1,283 @@
+//! Table configuration: seats, positions, stack depth and the bet-size menu.
+
 use serde::{Deserialize, Serialize};
+
+pub const MAX_SEATS: usize = 8;
+
+/// Stack depths offered in the UI (big blinds).
+pub const STACK_DEPTHS: [f32; 9] = [10.0, 20.0, 40.0, 60.0, 80.0, 100.0, 150.0, 200.0, 500.0];
+
+/// Table sizes offered in the UI.
+pub const TABLE_SIZES: [usize; 3] = [2, 6, 8];
 
 /// Everything that defines a preflop game. All amounts are in big blinds.
 ///
-/// Player 0 acts first preflop (SB heads-up, BTN in "BTN vs BB", …).
+/// Seats are numbered in preflop acting order: seat 0 acts first
+/// (UTG at a full table, the small blind/button heads-up) and the last seat is
+/// the big blind.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct PreflopConfig {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub players: [String; 2],
-    /// Effective stack, including the blind already posted.
+pub struct TableConfig {
+    /// 2 (heads-up), 6 or 8.
+    pub seats: usize,
+    /// Effective stack for every player, including blinds.
     pub stack: f32,
-    /// Amount each player has posted before acting.
-    pub blinds: [f32; 2],
-    /// Money in the pot that belongs to neither player (antes, folded blinds).
-    pub dead_money: f32,
-    /// Whether player 0 is in position after the flop.
-    pub first_in_position: bool,
-    /// Can player 0 just call the big blind ("limp") at the root?
-    pub allow_limp: bool,
-    /// Raise-to sizes (bb) for the first raise.
-    pub open_sizes: Vec<f32>,
-    /// Raise-to sizes (bb) for the big blind raising a limp.
-    pub limp_raise_sizes: Vec<f32>,
-    /// 3-bet sizes as a multiple of the raise faced (raise-to ÷ bet faced).
-    pub threebet_sizes: Vec<f32>,
-    /// 4-bet sizes as a multiple of the 3-bet faced.
-    pub fourbet_sizes: Vec<f32>,
-    /// 5-bet sizes as a multiple of the 4-bet faced (empty = all-in only).
-    pub fivebet_sizes: Vec<f32>,
-    /// Always offer an all-in option when a raise is allowed.
-    pub allow_allin: bool,
-    /// A raise that would put in at least this fraction of the stack becomes all-in.
+    pub small_blind: f32,
+    pub big_blind: f32,
+    /// Ante per player. Antes are dead money.
+    pub ante: f32,
+    /// Raise-to for a first-in raise (bb).
+    pub open_size: f32,
+    /// Raise-to when the small blind opens at a full table (bb).
+    pub sb_open_size: f32,
+    /// May the small blind complete when folded to? (Other seats never open-limp.)
+    pub sb_limp: bool,
+    /// Big blind's raise-to after a small-blind limp (bb).
+    pub iso_size: f32,
+    /// 3-bet as a multiple of the open, in position / out of position. 0 = all-in only.
+    pub threebet_ip: f32,
+    pub threebet_oop: f32,
+    /// Added to the 3-bet multiple for every player who called the open (squeezes).
+    pub squeeze_extra: f32,
+    /// 4-bet and 5-bet as multiples of the bet faced. 0 = all-in only.
+    pub fourbet: f32,
+    pub fivebet: f32,
+    /// All-in is offered alongside sized raises from this raise level on
+    /// (0 = open, 1 = 3-bet, 2 = 4-bet, …). Levels without a size are all-in only.
+    pub allin_from_level: u8,
+    /// A raise committing at least this share of the stack becomes all-in.
     pub allin_threshold: f32,
-    /// Share of raw equity the in-position player realizes postflop.
+    /// Share of raw equity realized after the flop at high stack-to-pot ratios.
+    /// Realization moves toward 100% as the stack-to-pot ratio falls.
     pub realization_ip: f32,
-    /// Share of raw equity the out-of-position player realizes postflop.
     pub realization_oop: f32,
 }
 
-impl Default for PreflopConfig {
+impl Default for TableConfig {
     fn default() -> Self {
-        Self {
-            id: "custom".into(),
-            name: "Custom".into(),
-            description: String::new(),
-            players: ["SB".into(), "BB".into()],
-            stack: 100.0,
-            blinds: [0.5, 1.0],
-            dead_money: 0.0,
-            first_in_position: true,
-            allow_limp: true,
-            open_sizes: vec![2.5],
-            limp_raise_sizes: vec![4.0],
-            threebet_sizes: vec![4.0],
-            fourbet_sizes: vec![2.3],
-            fivebet_sizes: vec![],
-            allow_allin: true,
-            allin_threshold: 0.45,
-            realization_ip: 1.0,
-            realization_oop: 0.85,
-        }
+        Self::for_depth(6, 100.0)
     }
 }
 
-impl PreflopConfig {
+impl TableConfig {
+    /// Sensible default sizes for a table size and stack depth.
+    pub fn for_depth(seats: usize, stack: f32) -> Self {
+        let base = Self {
+            seats,
+            stack,
+            small_blind: 0.5,
+            big_blind: 1.0,
+            ante: 0.0,
+            open_size: 2.5,
+            sb_open_size: 3.0,
+            sb_limp: true,
+            iso_size: 4.0,
+            threebet_ip: 3.0,
+            threebet_oop: 4.0,
+            squeeze_extra: 1.0,
+            fourbet: 2.2,
+            fivebet: 0.0,
+            allin_from_level: 2,
+            allin_threshold: 0.4,
+            realization_ip: 1.0,
+            realization_oop: 0.82,
+        };
+        if stack <= 15.0 {
+            Self {
+                open_size: 2.0,
+                sb_open_size: 2.0,
+                iso_size: 3.0,
+                threebet_ip: 0.0,
+                threebet_oop: 0.0,
+                fourbet: 0.0,
+                allin_from_level: 0,
+                ..base
+            }
+        } else if stack <= 30.0 {
+            Self {
+                open_size: 2.0,
+                sb_open_size: 2.5,
+                iso_size: 3.5,
+                threebet_ip: 0.0,
+                threebet_oop: 0.0,
+                fourbet: 0.0,
+                allin_from_level: 0,
+                ..base
+            }
+        } else if stack <= 50.0 {
+            Self {
+                open_size: 2.2,
+                sb_open_size: 2.5,
+                iso_size: 3.5,
+                threebet_ip: 3.0,
+                threebet_oop: 3.5,
+                fourbet: 0.0,
+                allin_from_level: 1,
+                ..base
+            }
+        } else if stack <= 70.0 {
+            Self {
+                open_size: 2.3,
+                sb_open_size: 2.8,
+                iso_size: 3.5,
+                threebet_oop: 3.75,
+                ..base
+            }
+        } else if stack <= 120.0 {
+            base
+        } else if stack <= 175.0 {
+            Self {
+                threebet_ip: 3.25,
+                threebet_oop: 4.25,
+                fourbet: 2.3,
+                allin_from_level: 3,
+                ..base
+            }
+        } else if stack <= 300.0 {
+            Self {
+                threebet_ip: 3.25,
+                threebet_oop: 4.25,
+                fourbet: 2.3,
+                fivebet: 2.2,
+                allin_from_level: 3,
+                ..base
+            }
+        } else {
+            Self {
+                threebet_ip: 3.5,
+                threebet_oop: 4.5,
+                fourbet: 2.4,
+                fivebet: 2.3,
+                allin_from_level: 4,
+                ..base
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        let finite = |x: f32| x.is_finite();
-        if !(finite(self.stack) && self.stack >= 1.0 && self.stack <= 1000.0) {
-            return Err("stack must be between 1 and 1000 bb".into());
+        if !matches!(self.seats, 2..=MAX_SEATS) {
+            return Err(format!("seats must be between 2 and {MAX_SEATS}"));
         }
-        if self
-            .blinds
-            .iter()
-            .any(|&b| !finite(b) || b < 0.0 || b >= self.stack)
+        let ok = |x: f32| x.is_finite() && x >= 0.0;
+        if !(ok(self.stack) && self.stack >= 2.0 && self.stack <= 1000.0) {
+            return Err("stack must be between 2 and 1000 bb".into());
+        }
+        if !(ok(self.small_blind)
+            && ok(self.big_blind)
+            && self.big_blind > 0.0
+            && self.small_blind <= self.big_blind)
         {
-            return Err("blinds must be ≥ 0 and smaller than the stack".into());
+            return Err("blinds must be positive with the small blind ≤ the big blind".into());
         }
-        if self.blinds[1] <= 0.0 {
-            return Err("the second player must post a blind".into());
+        if !ok(self.ante) {
+            return Err("ante must be ≥ 0".into());
         }
-        if !finite(self.dead_money) || self.dead_money < 0.0 {
-            return Err("dead money must be ≥ 0".into());
-        }
-        let lists = [
-            ("open sizes", &self.open_sizes, 0.0),
-            ("limp-raise sizes", &self.limp_raise_sizes, 0.0),
-            ("3-bet sizes", &self.threebet_sizes, 1.0),
-            ("4-bet sizes", &self.fourbet_sizes, 1.0),
-            ("5-bet sizes", &self.fivebet_sizes, 1.0),
-        ];
-        for (name, list, min) in lists {
-            if list.len() > 4 {
-                return Err(format!("at most 4 {name}"));
+        for (name, x) in [
+            ("open size", self.open_size),
+            ("small-blind open size", self.sb_open_size),
+            ("raise vs limp", self.iso_size),
+        ] {
+            if !(ok(x) && x > self.big_blind) {
+                return Err(format!("{name} must be bigger than the big blind"));
             }
-            if list.iter().any(|&x| !finite(x) || x <= min) {
-                return Err(format!("{name} must be > {min}"));
+        }
+        for (name, x) in [
+            ("3-bet in position", self.threebet_ip),
+            ("3-bet out of position", self.threebet_oop),
+            ("4-bet", self.fourbet),
+            ("5-bet", self.fivebet),
+        ] {
+            if !(ok(x) && (x == 0.0 || x > 1.0)) {
+                return Err(format!(
+                    "{name} must be 0 (all-in only) or a multiple above 1"
+                ));
             }
+        }
+        if !ok(self.squeeze_extra) {
+            return Err("squeeze extra must be ≥ 0".into());
         }
         if !(0.05..=1.0).contains(&self.allin_threshold) {
             return Err("all-in threshold must be between 0.05 and 1".into());
         }
         for r in [self.realization_ip, self.realization_oop] {
-            if !(finite(r) && r > 0.0 && r <= 2.0) {
+            if !(ok(r) && r > 0.0 && r <= 2.0) {
                 return Err("equity realization must be between 0 and 2".into());
             }
         }
         Ok(())
     }
 
-    /// Which player (0 or 1) is in position postflop.
-    pub fn ip_player(&self) -> usize {
-        if self.first_in_position {
+    pub fn sb_seat(&self) -> usize {
+        if self.seats == 2 {
             0
         } else {
-            1
+            self.seats - 2
         }
+    }
+
+    pub fn bb_seat(&self) -> usize {
+        self.seats - 1
+    }
+
+    /// Dead money from antes.
+    pub fn dead_money(&self) -> f32 {
+        self.ante * self.seats as f32
+    }
+
+    /// Order of acting after the flop (higher acts later = in position).
+    pub fn postflop_rank(&self, seat: usize) -> usize {
+        if self.seats == 2 {
+            // Heads-up the small blind is the button and acts last postflop.
+            if seat == 0 {
+                1
+            } else {
+                0
+            }
+        } else if seat == self.sb_seat() {
+            0
+        } else if seat == self.bb_seat() {
+            1
+        } else {
+            seat + 2
+        }
+    }
+
+    pub fn position_names(&self) -> Vec<String> {
+        let names: &[&str] = match self.seats {
+            2 => &["SB", "BB"],
+            3 => &["BTN", "SB", "BB"],
+            4 => &["CO", "BTN", "SB", "BB"],
+            5 => &["HJ", "CO", "BTN", "SB", "BB"],
+            6 => &["UTG", "HJ", "CO", "BTN", "SB", "BB"],
+            7 => &["UTG", "LJ", "HJ", "CO", "BTN", "SB", "BB"],
+            _ => &["UTG", "UTG+1", "LJ", "HJ", "CO", "BTN", "SB", "BB"],
+        };
+        names.iter().map(|s| s.to_string()).collect()
     }
 }
 
-/// Ready-made scenarios shown in the UI.
-pub fn presets() -> Vec<PreflopConfig> {
-    vec![
-        PreflopConfig {
-            id: "hu-100".into(),
-            name: "Heads-up · 100bb".into(),
-            description: "Two-handed cash game. SB is the button and in position after the flop."
-                .into(),
-            ..Default::default()
-        },
-        PreflopConfig {
-            id: "hu-40".into(),
-            name: "Heads-up · 40bb".into(),
-            description: "Shallower heads-up spot. 4-bets are all-in.".into(),
-            stack: 40.0,
-            open_sizes: vec![2.0],
-            limp_raise_sizes: vec![3.5],
-            threebet_sizes: vec![3.5],
-            fourbet_sizes: vec![],
-            ..Default::default()
-        },
-        PreflopConfig {
-            id: "btn-bb-100".into(),
-            name: "6-max BTN vs BB · 100bb".into(),
-            description: "Folded to the button; the small blind folds and its 0.5bb is dead money."
-                .into(),
-            players: ["BTN".into(), "BB".into()],
-            blinds: [0.0, 1.0],
-            dead_money: 0.5,
-            allow_limp: false,
-            open_sizes: vec![2.5],
-            threebet_sizes: vec![4.5],
-            fourbet_sizes: vec![2.2],
-            realization_oop: 0.8,
-            ..Default::default()
-        },
-        PreflopConfig {
-            id: "sb-bb-100".into(),
-            name: "6-max SB vs BB · 100bb".into(),
-            description:
-                "Blind battle. SB acts first preflop but is out of position after the flop.".into(),
-            first_in_position: false,
-            open_sizes: vec![3.0],
-            limp_raise_sizes: vec![3.5],
-            threebet_sizes: vec![3.0],
-            fourbet_sizes: vec![2.3],
-            realization_oop: 0.8,
-            ..Default::default()
-        },
-        PreflopConfig {
-            id: "pushfold-10".into(),
-            name: "Push/fold · 10bb".into(),
-            description:
-                "SB shoves or folds, BB calls or folds. Fully exact, no equity model involved."
-                    .into(),
-            stack: 10.0,
-            allow_limp: false,
-            open_sizes: vec![],
-            limp_raise_sizes: vec![],
-            threebet_sizes: vec![],
-            fourbet_sizes: vec![],
-            ..Default::default()
-        },
-    ]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_validate_for_every_offered_depth() {
+        for &seats in &TABLE_SIZES {
+            for &d in &STACK_DEPTHS {
+                TableConfig::for_depth(seats, d).validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn positions_and_order() {
+        let c = TableConfig::for_depth(6, 100.0);
+        assert_eq!(c.position_names(), ["UTG", "HJ", "CO", "BTN", "SB", "BB"]);
+        // BTN is last postflop, SB first.
+        let ranks: Vec<_> = (0..6).map(|s| c.postflop_rank(s)).collect();
+        assert_eq!(ranks.iter().max(), Some(&c.postflop_rank(3)));
+        assert_eq!(c.postflop_rank(4), 0);
+        let hu = TableConfig::for_depth(2, 100.0);
+        assert!(hu.postflop_rank(0) > hu.postflop_rank(1));
+    }
 }

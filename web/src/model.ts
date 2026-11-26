@@ -1,7 +1,6 @@
-import type { ActionView, HandClassInfo, NodeView, Snapshot, StaticData } from './types';
+import type { ActionView, HandClassInfo, NodeInfo, StaticData } from './types';
 
 export const H = 169;
-export const RANKS = 'AKQJT98765432';
 
 /** Action colours: poker-tool conventions (fold blue, call green, raises red),
  *  with all-in in the purple of the highest-value chip. */
@@ -10,36 +9,34 @@ const CALL = '#3f9e6e';
 const RAISES = ['#e46a5c', '#c8443f', '#9f2d36', '#7c2230'];
 const ALLIN = '#7a4bb8';
 
+export function kindColor(kind: ActionView['kind']): string {
+  switch (kind) {
+    case 'fold':
+      return FOLD;
+    case 'check':
+    case 'call':
+      return CALL;
+    case 'all_in':
+      return ALLIN;
+    default:
+      return RAISES[0];
+  }
+}
+
 export function actionColors(actions: ActionView[]): string[] {
   let r = 0;
-  return actions.map((a) => {
-    switch (a.kind) {
-      case 'fold':
-        return FOLD;
-      case 'check':
-      case 'call':
-        return CALL;
-      case 'all_in':
-        return ALLIN;
-      default:
-        return RAISES[Math.min(r++, RAISES.length - 1)];
-    }
-  });
+  return actions.map((a) => (a.kind === 'raise' ? RAISES[Math.min(r++, RAISES.length - 1)] : kindColor(a.kind)));
 }
 
-export function strategyOf(node: NodeView, cls: number): number[] {
-  return node.actions.map((_, a) => node.strategy[a * H + cls]);
-}
-
-/** Combos of `player` in range at `node`. */
-export function rangeCombos(node: NodeView, player: number, classes: HandClassInfo[]): number {
+/** Combos of a reach vector. */
+export function rangeCombos(reach: number[], classes: HandClassInfo[]): number {
   let s = 0;
-  for (let i = 0; i < H; i++) s += node.reach[player][i] * classes[i].combos;
+  for (let i = 0; i < H; i++) s += reach[i] * classes[i].combos;
   return s;
 }
 
 /** Combo-weighted frequency of each action over the actor's range. */
-export function actionFrequencies(node: NodeView, classes: HandClassInfo[]): number[] {
+export function actionFrequencies(node: NodeInfo, classes: HandClassInfo[]): number[] {
   const p = node.player ?? 0;
   const out = node.actions.map(() => 0);
   let total = 0;
@@ -52,9 +49,9 @@ export function actionFrequencies(node: NodeView, classes: HandClassInfo[]): num
   return total > 0 ? out.map((x) => x / total) : out;
 }
 
-/** All-in equity of class `cls` against `player`'s range at `node`, blocker-aware. */
-export function equityVsRange(data: StaticData, node: NodeView, cls: number, opponent: number): number | null {
-  const r = node.reach[opponent];
+/** All-in equity of class `cls` against `seat`'s range at `node`, blocker-aware. */
+export function equityVsRange(data: StaticData, node: NodeInfo, cls: number, seat: number): number | null {
+  const r = node.reach[seat];
   let num = 0;
   let den = 0;
   for (let j = 0; j < H; j++) {
@@ -65,20 +62,41 @@ export function equityVsRange(data: StaticData, node: NodeView, cls: number, opp
   return den > 0 ? num / den : null;
 }
 
-/** Path of (node, action) pairs from the root to `id`. */
-export function pathTo(snap: Snapshot, id: number): { node: number; action: number }[] {
-  const out: { node: number; action: number }[] = [];
-  let cur = snap.nodes[id];
-  while (cur && cur.parent !== null && cur.parent_action !== null) {
-    out.push({ node: cur.parent, action: cur.parent_action });
-    cur = snap.nodes[cur.parent];
+/** The player whose bet the actor faces (last raiser), if any. */
+export function lastAggressor(node: NodeInfo): number | null {
+  for (let k = node.path.length - 1; k >= 0; k--) {
+    const s = node.path[k];
+    if (s.kind === 'raise' || s.kind === 'all_in') return s.seat;
   }
-  return out.reverse();
+  return null;
+}
+
+/** The opponent to compare a hand against: whoever bet, else the big blind. */
+export function mainOpponent(node: NodeInfo): number {
+  const p = node.player ?? 0;
+  const agg = lastAggressor(node);
+  if (agg !== null && agg !== p) return agg;
+  const n = node.contrib.length;
+  const bb = n - 1;
+  return bb !== p ? bb : n - 2;
+}
+
+/** Last action label of every seat along the line, if it acted. */
+export function lastActions(node: NodeInfo): (string | null)[] {
+  const out: (string | null)[] = node.contrib.map(() => null);
+  for (const s of node.path) out[s.seat] = s.label;
+  return out;
+}
+
+export function lastKinds(node: NodeInfo): (ActionView['kind'] | null)[] {
+  const out: (ActionView['kind'] | null)[] = node.contrib.map(() => null);
+  for (const s of node.path) out[s.seat] = s.kind;
+  return out;
 }
 
 export function fmtBB(x: number, digits = 2): string {
   const s = x.toFixed(digits);
-  return s.replace(/\.?0+$/, '') || '0';
+  return s.includes('.') ? s.replace(/\.?0+$/, '') : s;
 }
 
 export function fmtPct(x: number, digits = 1): string {
@@ -102,25 +120,22 @@ export function evColor(ev: number, scale: number): string {
   return `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
 }
 
-export function describeTerminal(snap: Snapshot, node: NodeView): { title: string; detail: string } {
-  const [p0, p1] = snap.players;
+export function describeTerminal(names: string[], node: NodeInfo): { title: string; detail: string } {
   const pot = fmtBB(node.pot);
   switch (node.terminal) {
-    case 'fold': {
-      const folder = snap.players[node.folder ?? 0];
-      const winner = snap.players[1 - (node.folder ?? 0)];
-      return { title: `${folder} folds`, detail: `${winner} wins the ${pot}bb pot.` };
+    case 'uncontested': {
+      const w = names[node.winner ?? 0];
+      return { title: `${w} wins the pot`, detail: `Everyone else folded. ${w} takes ${pot}bb.` };
     }
-    case 'showdown':
-      return {
-        title: 'All-in and called',
-        detail: `${pot}bb pot, settled by all-in equity over all five board cards.`,
-      };
+    case 'showdown': {
+      const [a, b] = node.in_pot.map((s) => names[s]);
+      return { title: 'All-in and called', detail: `${a} and ${b} are all-in for a ${pot}bb pot, settled by all-in equity.` };
+    }
     default: {
-      const ip = snap.players[snap.ip_player];
+      const [oop, ip] = node.in_pot.map((s) => names[s]);
       return {
         title: 'On to the flop',
-        detail: `${pot}bb pot (${p0} put in ${fmtBB(node.contrib[0])}bb, ${p1} ${fmtBB(node.contrib[1])}bb). ${ip} is in position. Settled by the equity-realization model until postflop solving is added.`,
+        detail: `${oop} and ${ip} see a flop with ${pot}bb in the pot; ${ip} is in position. The pot is settled by the equity-realization model until postflop solving is added.`,
       };
     }
   }
