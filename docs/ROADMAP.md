@@ -2,34 +2,51 @@
 
 The goal: a solver that handles preflop and postflop spots, runs fast, and is pleasant to study with.
 
-## Done: preflop, version 1
+## Done
+
+### Preflop, version 1
 
 - Heads-up preflop trees with configurable sizes, limps, all-in rules and dead money.
 - Discounted CFR over 169 hand classes with exact card removal; exact best-response exploitability.
 - Equity-realization model for pots that see a flop.
-- Web UI: presets, settings, live convergence, tree navigation, strategy grid, EV heat map, hand detail.
 
-## Next: preflop, version 2
+### Multiway preflop
 
-- Save and load solutions; export ranges as text (e.g. `AA,AKs,KQo:0.5`) for other tools.
-- Hand-specific equity realization (suited and connected hands realize more), later fed by postflop solves.
+- N-player preflop trees (two to six seats) with open, 3-bet and 4-bet sizes, squeeze sizing per caller, raise caps, optional limps and cold-called 3-bets.
+- Monte Carlo CFR with external sampling, vectorized over the traverser's 169 classes; one deal (and one board evaluation) serves every player. Linear equity-realization model for multiway flops.
+- Checked against the exact heads-up push/fold equilibrium.
+
+### Postflop, version 1
+
+- Flop, turn and river trees for two or three players: bet sizes as % of pot per street, raises as % of the pot after calling, raise caps, all-in threshold; chance nodes for every turn and river card.
+- Discounted CFR over concrete combos; O(n) two-player showdowns and an exact three-player showdown via inclusion–exclusion over shared cards (both checked against brute force).
+- Best-response exploitability (three players: average best-response gain), memory guard on tree size, rayon over chance nodes natively, wasm SIMD in the browser.
+- UI: board picker, ranges as text with a live preview, card picker at chance nodes, per-combo detail, "Play this flop" from a preflop result.
+
+### Player profiles
+
+- Balanced, calling station, nit, maniac, polarized and honest, each with an intensity. Profiles transform the equilibrium by where each hand ranks in the range, the continuing range and the betting range.
+- Every solver locks the profiled players and re-solves the hero (warm-started), showing the adjusted strategy, the equilibrium, a change heat map and the EV gained.
+
+## Next: speed and memory
+
+- Multithreading in the browser (wasm threads + SharedArrayBuffer, which needs cross-origin isolation headers). Flop solves are about 2.5 s per iteration single-threaded in WebAssembly; four threads would make them practical.
+- Suit isomorphism on the flop and turn (two-tone and monotone boards shrink the turn by a quarter to a half).
+- Compressed storage (16-bit regrets and strategy sums) so wide-range 100bb flops fit in a browser tab; the default flop preset needs about 660 MB today.
+- A faster three-way showdown: the current exact evaluation is O(52·n) per terminal, which makes three-way turns about a second per iteration in the browser.
+
+## Next: study features
+
+- Save and load solutions; export ranges as text for other tools.
+- Aggregate reports across many flops.
+- Custom node locking: set one opponent node by hand instead of through a profile.
+- Profiles that differ by street (for example a player who calls the flop too much but folds the river too often), and fitting a profile to observed frequencies.
 - Rake (percentage and cap) in called pots.
-- More than one size per level in the UI presets; compare two solutions side by side.
-- 6-max as a real multi-player game instead of two-player subgames. This needs multiway equity and a different solver (CFR for more than two players has no equilibrium guarantee, so this is a research decision to make first).
 
-## Then: postflop solver
-
-- Flop, turn and river trees over all 1,326 combos, with bet sizes as % of pot, raises, donks and all-in thresholds.
-- Suit isomorphism on the flop and turn to cut the tree size.
-- Same DCFR engine with SIMD and multithreading: rayon natively, Web Workers + SharedArrayBuffer in the browser.
-- Compressed storage (16-bit regrets and strategies) so 100bb single-raised-pot flops fit in browser memory.
-- UI: board picker, ranges taken straight from a preflop solution, strategy / EV / equity views per hand and per combo, and aggregate reports across many flops.
-
-## Joining the two
+## Joining preflop and postflop
 
 - Replace the equity-realization model at preflop terminals with values from postflop solves (or a learned approximation of them), making preflop solutions consistent with postflop play.
 
-## Performance
+## Desktop
 
-- WebAssembly SIMD (`-C target-feature=+simd128`) for the 169×169 matrix products.
-- Desktop build (for example Tauri) for postflop trees that are too large for a browser tab.
+- A desktop build (for example Tauri) for postflop trees that are too large for a browser tab, using native threads.

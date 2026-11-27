@@ -1,0 +1,14 @@
+[package]
+name = "postflop"
+description = "Postflop game trees (flop, turn, river) for two or three players and a Discounted CFR solver over all 1,326 combos with exact card removal."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+poker-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon = { workspace = true, optional = true }
+
+[features]
+parallel = ["dep:rayon"]

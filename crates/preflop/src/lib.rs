@@ -19,8 +19,9 @@ pub mod data;
 pub mod snapshot;
 pub mod solver;
 pub mod tree;
+pub mod view;
 
 pub use config::{presets, PreflopConfig};
 pub use snapshot::Snapshot;
-pub use solver::{Exploitability, PreflopSolver};
+pub use solver::{ExploitInfo, Exploitability, PreflopSolver};
 pub use tree::{ActionKind, Tree};

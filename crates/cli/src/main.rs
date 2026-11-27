@@ -5,6 +5,8 @@
 //! gto solve <preset|config.json> [iterations] [--json out.json]
 //! gto equity <class> <class>          e.g. gto equity AKs QQ
 //! gto vsrandom <class>                equity vs a random hand
+//! gto postflop <preset|config.json> [iterations]
+//! gto multiway <preset|config.json> [iterations]
 //! ```
 
 use poker_core::hands::{HandClass, NUM_CLASSES};
@@ -114,6 +116,92 @@ fn solve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn postflop_cmd(args: &[String]) -> Result<(), String> {
+    let arg = args.first().ok_or("usage: gto postflop <preset|config.json> [iterations]")?;
+    let cfg = match postflop::presets().into_iter().find(|c| &c.id == arg) {
+        Some(c) => c,
+        None => {
+            let text = std::fs::read_to_string(arg).map_err(|e| format!("{arg}: {e}"))?;
+            serde_json::from_str(&text).map_err(|e| format!("{arg}: {e}"))?
+        }
+    };
+    let iters: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(500);
+    let start = Instant::now();
+    let mut s = postflop::PostflopSolver::new(cfg, 4096)?;
+    println!(
+        "{} — {} nodes ({} decisions), {} showdown boards, hands {:?}, {:.0} MB, built in {:.0} ms",
+        s.config.name,
+        s.tree.nodes.len(),
+        s.tree.num_decisions(),
+        s.tree.boards.len(),
+        s.hands.iter().map(|h| h.len()).collect::<Vec<_>>(),
+        s.memory_bytes() as f64 / 1048576.0,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    let start = Instant::now();
+    let mut done = 0;
+    for &cp in [10u32, 25, 50, 100, 200, 500, 1000, 2000, 5000].iter().filter(|&&c| c <= iters).chain(std::iter::once(&iters)) {
+        if cp <= done {
+            continue;
+        }
+        s.run(cp - done);
+        done = cp;
+        let solve_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        let e = s.exploitability();
+        println!(
+            "  iter {:>5}  exploitability {:>9.3} mbb/hand ({:.3}% pot)  values {:?}  {:>8.0} ms (+{:.0} ms check)",
+            done,
+            e.mbb_per_hand,
+            e.pct_pot,
+            e.value.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
+            solve_ms,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    Ok(())
+}
+
+fn multiway_cmd(args: &[String]) -> Result<(), String> {
+    let arg = args.first().ok_or("usage: gto multiway <preset|config.json> [iterations]")?;
+    let cfg = match multiway::presets().into_iter().find(|c| &c.id == arg) {
+        Some(c) => c,
+        None => {
+            let text = std::fs::read_to_string(arg).map_err(|e| format!("{arg}: {e}"))?;
+            serde_json::from_str(&text).map_err(|e| format!("{arg}: {e}"))?
+        }
+    };
+    let iters: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200_000);
+    let mut s = multiway::MultiwaySolver::new(cfg)?;
+    println!(
+        "{} — {} nodes ({} decisions), {:.0} MB",
+        s.config.name,
+        s.tree.nodes.len(),
+        s.tree.num_decisions(),
+        s.memory_bytes() as f64 / 1048576.0
+    );
+    let start = Instant::now();
+    let chunk = (iters / 10).max(1);
+    let mut done = 0;
+    while done < iters {
+        let k = chunk.min(iters - done);
+        s.run(k);
+        done += k;
+        println!(
+            "  iter {:>9}  strategy moved {:>6.3}%  {:>8.0} ms",
+            done,
+            s.movement() * 100.0,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    let v = s.node_view(0, 0);
+    for (a, act) in v.actions.iter().enumerate() {
+        let f: f32 = (0..169).map(|c| v.strategy[a * 169 + c] * poker_core::HandClass::from_id(c).num_combos() as f32).sum::<f32>() / 1326.0;
+        println!("  {} {:<14} {:>6.1}%", s.config.players[0], act.label, f * 100.0);
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(|s| s.as_str()) {
@@ -124,6 +212,8 @@ fn main() {
             Ok(())
         }
         Some("solve") => solve(&args[1..]),
+        Some("postflop") => postflop_cmd(&args[1..]),
+        Some("multiway") => multiway_cmd(&args[1..]),
         Some("equity") => (|| {
             let a =
                 class_id(args.get(1).ok_or("usage: gto equity AKs QQ")?).ok_or("unknown hand")?;

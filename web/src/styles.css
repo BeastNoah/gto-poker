@@ -805,6 +805,412 @@ input[type='range'] {
   color: var(--faint);
 }
 
+/* ---------- mode tabs, controls ---------- */
+
+.tabs--mode {
+  margin-right: auto;
+  margin-left: 12px;
+}
+
+.tabs--mode button {
+  padding: 6px 16px;
+  font-size: var(--step-0);
+  font-stretch: 105%;
+}
+
+.tabs--full {
+  display: flex;
+}
+
+.tabs--full button {
+  flex: 1;
+}
+
+.spot__controls {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.spot__tag {
+  display: inline-block;
+  margin-left: 12px;
+  padding: 3px 9px 4px;
+  border-radius: 999px;
+  background: var(--brass-soft);
+  color: var(--brass);
+  font-size: var(--step--1);
+  font-weight: 700;
+  font-stretch: 100%;
+  letter-spacing: 0;
+  vertical-align: middle;
+}
+
+.btn--small {
+  padding: 4px 10px;
+  font-size: 0.75rem;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.action__size {
+  color: var(--faint);
+}
+
+.status__text {
+  max-width: 46ch;
+}
+
+/* ---------- cards ---------- */
+
+.card {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: #f1ede4;
+  border-radius: 5px;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.4), inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+  font-weight: 760;
+  font-stretch: 85%;
+  line-height: 1;
+}
+
+.card--sm {
+  width: 26px;
+  height: 34px;
+  font-size: 0.875rem;
+}
+
+.card--md {
+  width: 34px;
+  height: 46px;
+  font-size: 1.05rem;
+}
+
+.card--lg {
+  width: 44px;
+  height: 60px;
+  font-size: 1.35rem;
+}
+
+.card__suit {
+  font-size: 0.85em;
+  margin-top: 1px;
+}
+
+/* Suit colours are tuned for the dark UI; on the white card face, deepen them. */
+.card[style*='201, 209, 220'] {
+  color: #1d2633 !important;
+}
+
+.cardtext {
+  display: inline-flex;
+  gap: 2px;
+  font-weight: 650;
+  font-stretch: 85%;
+}
+
+.boardline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.boardline__pot {
+  margin-left: 10px;
+  color: var(--muted);
+  font-size: var(--step-0);
+}
+
+.crumbs__card {
+  font-weight: 700;
+}
+
+/* ---------- board picker ---------- */
+
+.picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.picker__board {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.picker__slot {
+  width: 26px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  background: none;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.picker__slot--empty {
+  border: 1px dashed var(--faint);
+  cursor: default;
+}
+
+.picker__slot--optional {
+  border-color: var(--line);
+}
+
+.picker__buttons {
+  margin-left: auto;
+}
+
+.picker__deck,
+.deal__grid {
+  display: grid;
+  grid-template-columns: repeat(13, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.picker__card,
+.deal__card {
+  border: 0;
+  border-radius: 3px;
+  background: var(--panel-2);
+  padding: 3px 0 2px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  font-stretch: 80%;
+  line-height: 1.05;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.picker__card small,
+.deal__card small {
+  font-size: 0.7rem;
+}
+
+.picker__card:hover,
+.deal__card:hover:not(:disabled) {
+  background: #253041;
+}
+
+.picker__card.is-on {
+  background: #f1ede4;
+  box-shadow: inset 0 0 0 2px var(--brass);
+}
+
+.deal {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: flex-start;
+  max-width: 640px;
+}
+
+.deal__grid {
+  width: 100%;
+  gap: 4px;
+}
+
+.deal__card {
+  padding: 8px 0 6px;
+  font-size: var(--step-0);
+}
+
+.deal__card small {
+  font-size: var(--step--1);
+}
+
+.deal__card:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+/* ---------- ranges ---------- */
+
+.range textarea {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+  background: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 0.75rem;
+  font-stretch: 85%;
+  line-height: 1.4;
+}
+
+.range__body {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.minigrid {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(13, 4px);
+  gap: 1px;
+  padding: 3px;
+  background: var(--ink);
+  border-radius: 4px;
+  border: 1px solid var(--line);
+}
+
+.minigrid span {
+  width: 4px;
+  height: 4px;
+  background: var(--panel-2);
+}
+
+/* ---------- players and profiles ---------- */
+
+.players {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.players h2 {
+  font-size: var(--step-0);
+  font-weight: 700;
+  font-stretch: 110%;
+}
+
+.players__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.seat {
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.seat--profiled {
+  border-color: rgba(212, 168, 75, 0.45);
+}
+
+.seat__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.seat__name {
+  font-weight: 700;
+  font-stretch: 95%;
+  min-width: 36px;
+}
+
+.seat select {
+  flex: 1;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 5px 7px;
+  font-size: var(--step--1);
+}
+
+.seat__blurb {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.players__result p {
+  font-size: var(--step--1);
+  color: var(--muted);
+}
+
+.players__result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.is-gain {
+  color: #6fd09b;
+}
+
+/* ---------- combos in the hand detail ---------- */
+
+.combos h3 {
+  margin: 0 0 6px;
+  font-size: var(--step--1);
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.combos ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 240px;
+  overflow: auto;
+}
+
+.combos li {
+  display: grid;
+  grid-template-columns: 52px 1fr 40px 44px;
+  gap: 8px;
+  align-items: center;
+  font-size: var(--step--1);
+}
+
+.combos__mix {
+  display: flex;
+  height: 10px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+
+.combos__num {
+  text-align: right;
+  font-stretch: 85%;
+  color: var(--muted);
+}
+
+.detail__gto {
+  color: var(--muted);
+  text-align: right;
+}
+
+.terminal__ranges--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  max-width: 1200px;
+}
+
+.terminal p + p,
+.terminal .btn {
+  margin-top: 14px;
+}
+
 /* ---------- responsive ---------- */
 
 @media (max-width: 1240px) {
@@ -821,6 +1227,21 @@ input[type='range'] {
 @media (max-width: 860px) {
   .layout {
     grid-template-columns: 1fr;
+  }
+  .tabs--mode {
+    order: 3;
+    margin: 0;
+  }
+  .status {
+    flex-wrap: wrap;
+  }
+  .terminal__ranges--3 {
+    grid-template-columns: 1fr;
+  }
+  .boardline .card--lg {
+    width: 36px;
+    height: 50px;
+    font-size: 1.1rem;
   }
   .main {
     order: -1;

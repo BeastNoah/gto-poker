@@ -5,7 +5,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release -p solver-wasm --target wasm32-unknown-unknown
+# SIMD128 is supported by every current browser (Chrome 91+, Firefox 89+, Safari 16.4+).
+RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+simd128" \
+  cargo build --release -p solver-wasm --target wasm32-unknown-unknown
 wasm-bindgen \
   --target web \
   --out-dir web/src/wasm \
@@ -14,7 +16,7 @@ wasm-bindgen \
 
 # Optional: shrink further if binaryen is installed.
 if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int \
+  wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-simd \
     web/src/wasm/solver_bg.wasm -o web/src/wasm/solver_bg.wasm
 fi
 ls -lh web/src/wasm/solver_bg.wasm

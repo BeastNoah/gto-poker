@@ -36,3 +36,22 @@ pub fn class_combos() -> &'static [f32; NUM_CLASSES] {
         out
     })
 }
+
+/// Equity of each class against a random hand: a static strength order.
+pub fn strength_vs_random() -> &'static [f32] {
+    static S: OnceLock<Vec<f32>> = OnceLock::new();
+    S.get_or_init(|| {
+        let eq = equity();
+        let w = pair_weights();
+        (0..NUM_CLASSES)
+            .map(|i| {
+                let (mut num, mut den) = (0f64, 0f64);
+                for j in 0..NUM_CLASSES {
+                    num += (w[i * NUM_CLASSES + j] * eq.get(i, j)) as f64;
+                    den += w[i * NUM_CLASSES + j] as f64;
+                }
+                (num / den) as f32
+            })
+            .collect()
+    })
+}

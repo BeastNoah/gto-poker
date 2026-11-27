@@ -1,0 +1,11 @@
+[package]
+name = "multiway"
+description = "Preflop for three to six players: an N-player betting tree and Monte Carlo CFR (external sampling) over the 169 hand classes."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+poker-core.workspace = true
+preflop.workspace = true
+serde.workspace = true
+serde_json.workspace = true

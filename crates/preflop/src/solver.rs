@@ -7,7 +7,8 @@
 
 use crate::config::PreflopConfig;
 use crate::data::{equity, pair_weights, TOTAL_DEALS};
-use crate::tree::{Terminal, Tree, MAX_ACTIONS};
+use crate::tree::{ActionKind, Terminal, Tree, MAX_ACTIONS};
+use poker_core::profile::{self, Move, Tendency};
 use poker_core::NUM_CLASSES as H;
 
 pub type Row = [f32; H];
@@ -95,13 +96,35 @@ pub struct Exploitability {
     pub best_response: [f64; 2],
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ExploitInfo {
+    pub hero: usize,
+    pub tendencies: Vec<Tendency>,
+    pub iterations: u32,
+    /// Hero's value (bb/hand) playing the equilibrium against the profiled opponent.
+    pub gto_value: f64,
+}
+
+pub fn to_move(k: ActionKind) -> Move {
+    match k {
+        ActionKind::Fold => Move::Fold,
+        ActionKind::Check => Move::Check,
+        ActionKind::Call => Move::Call,
+        ActionKind::Raise => Move::Bet,
+        ActionKind::AllIn => Move::AllIn,
+    }
+}
+
 pub struct PreflopSolver {
     pub config: PreflopConfig,
     pub tree: Tree,
     mats: Matrices,
     regrets: Vec<f32>,
     strat_sum: Vec<f32>,
+    locks: Vec<Option<Vec<f32>>>,
+    gto: Option<Vec<f32>>,
     pub iteration: u32,
+    pub exploit: Option<ExploitInfo>,
 }
 
 impl PreflopSolver {
@@ -110,13 +133,17 @@ impl PreflopSolver {
         let tree = Tree::build(&config);
         let mats = Matrices::new(&config);
         let n = tree.storage;
+        let nodes = tree.nodes.len();
         Ok(Self {
             config,
             tree,
             mats,
             regrets: vec![0.0; n],
             strat_sum: vec![0.0; n],
+            locks: vec![None; nodes],
+            gto: None,
             iteration: 0,
+            exploit: None,
         })
     }
 
@@ -135,7 +162,13 @@ impl PreflopSolver {
                 strat: (tp / t).powf(GAMMA) as f32,
             };
             for p in 0..2 {
+                if self.exploit.as_ref().is_some_and(|e| e.hero != p) {
+                    continue;
+                }
                 self.cfr(0, p, &ones, &ones, &disc);
+            }
+            if let Some(e) = &mut self.exploit {
+                e.iterations += 1;
             }
         }
     }
@@ -144,6 +177,10 @@ impl PreflopSolver {
     fn current_strategy(&self, node: usize, out: &mut [f32]) {
         let n = &self.tree.nodes[node];
         let na = n.actions.len();
+        if let Some(l) = &self.locks[node] {
+            out[..na * H].copy_from_slice(l);
+            return;
+        }
         let regrets = &self.regrets[n.offset..n.offset + na * H];
         for i in 0..H {
             let mut sum = 0f32;
@@ -166,7 +203,24 @@ impl PreflopSolver {
     pub fn average_strategy(&self, node: usize, out: &mut [f32]) {
         let n = &self.tree.nodes[node];
         let na = n.actions.len();
-        let sums = &self.strat_sum[n.offset..n.offset + na * H];
+        if let Some(l) = &self.locks[node] {
+            out[..na * H].copy_from_slice(l);
+            return;
+        }
+        Self::normalize(&self.strat_sum[n.offset..n.offset + na * H], na, out);
+    }
+
+    /// The equilibrium strategy saved before profiles were applied.
+    pub fn gto_strategy(&self, node: usize, out: &mut [f32]) {
+        let n = &self.tree.nodes[node];
+        let na = n.actions.len();
+        match &self.gto {
+            Some(g) => Self::normalize(&g[n.offset..n.offset + na * H], na, out),
+            None => self.average_strategy(node, out),
+        }
+    }
+
+    fn normalize(sums: &[f32], na: usize, out: &mut [f32]) {
         for i in 0..H {
             let mut total = 0f32;
             for a in 0..na {
@@ -248,6 +302,9 @@ impl PreflopSolver {
                     value[i] += sigma[a * H + i] * child_vals[a][i];
                 }
             }
+            if self.locks[node].is_some() {
+                return value;
+            }
             let regrets = &mut self.regrets[offset..offset + na * H];
             let sums = &mut self.strat_sum[offset..offset + na * H];
             for a in 0..na {
@@ -323,7 +380,11 @@ impl PreflopSolver {
             *slot = v.iter().map(|&x| x as f64).sum::<f64>() / TOTAL_DEALS;
         }
         let dead = self.config.dead_money as f64;
-        let expl = ((br[0] + br[1] - dead) / 2.0).max(0.0);
+        let expl = match &self.exploit {
+            // What the hero still leaves on the table against the profiled opponent.
+            Some(e) => (br[e.hero] - self.value(e.hero, false)).max(0.0),
+            None => ((br[0] + br[1] - dead) / 2.0).max(0.0),
+        };
         let start_pot = (self.config.blinds[0] + self.config.blinds[1]) as f64 + dead;
         Exploitability {
             mbb_per_hand: expl * 1000.0,
@@ -334,12 +395,18 @@ impl PreflopSolver {
 
     /// Values of every class for `hero` at every node under both average strategies.
     /// Fills `ev[node][i]` with the hand's expected net result (bb) given it reaches the node.
-    pub(crate) fn evaluate(
+    pub(crate) fn evaluate(&self, node: usize, hero: usize, reach_opp: &Row, ev: &mut [Row]) -> Row {
+        self.evaluate_as(node, hero, reach_opp, ev, false)
+    }
+
+    /// Like `evaluate`, with the hero playing the equilibrium when `hero_gto` is set.
+    pub(crate) fn evaluate_as(
         &self,
         node: usize,
         hero: usize,
         reach_opp: &Row,
         ev: &mut [Row],
+        hero_gto: bool,
     ) -> Row {
         let n = &self.tree.nodes[node];
         let value = if n.terminal.is_some() {
@@ -348,12 +415,16 @@ impl PreflopSolver {
             let actor = n.player.unwrap();
             let na = n.actions.len();
             let mut sigma = [0f32; MAX_ACTIONS * H];
-            self.average_strategy(node, &mut sigma);
+            if actor == hero && hero_gto {
+                self.gto_strategy(node, &mut sigma);
+            } else {
+                self.average_strategy(node, &mut sigma);
+            }
             let mut value = [0f32; H];
             for a in 0..na {
                 let child = n.children[a];
                 if actor == hero {
-                    let v = self.evaluate(child, hero, reach_opp, ev);
+                    let v = self.evaluate_as(child, hero, reach_opp, ev, hero_gto);
                     for i in 0..H {
                         value[i] += sigma[a * H + i] * v[i];
                     }
@@ -362,7 +433,7 @@ impl PreflopSolver {
                     for i in 0..H {
                         ro[i] *= sigma[a * H + i];
                     }
-                    let v = self.evaluate(child, hero, &ro, ev);
+                    let v = self.evaluate_as(child, hero, &ro, ev, hero_gto);
                     for i in 0..H {
                         value[i] += v[i];
                     }
@@ -400,6 +471,78 @@ impl PreflopSolver {
             }
         }
         out
+    }
+
+    /// Value (bb/hand) of `hero`, playing the equilibrium when `hero_gto` is set.
+    pub fn value(&self, hero: usize, hero_gto: bool) -> f64 {
+        let ones = [1f32; H];
+        let mut scratch = vec![[0f32; H]; self.tree.nodes.len()];
+        let v = self.evaluate_as(0, hero, &ones, &mut scratch, hero_gto);
+        v.iter().map(|&x| x as f64).sum::<f64>() / TOTAL_DEALS
+    }
+
+    /// Lock the opponent to its profile applied to the equilibrium and let the hero
+    /// adjust. Call again to change the profile.
+    pub fn apply_profiles(&mut self, hero: usize, tendencies: &[Tendency]) {
+        match &self.gto {
+            Some(g) => self.strat_sum.copy_from_slice(g),
+            None => self.gto = Some(self.strat_sum.clone()),
+        }
+        self.locks = vec![None; self.tree.nodes.len()];
+        let villain = 1 - hero;
+        let t = tendencies.get(villain).copied().unwrap_or_default();
+        if !t.is_balanced() {
+            let strength = crate::data::strength_vs_random();
+            let combos = crate::data::class_combos();
+            let mut reach = vec![[0f32; H]; self.tree.nodes.len()];
+            reach[0] = [1.0; H];
+            let mut sigma = [0f32; MAX_ACTIONS * H];
+            for id in 0..self.tree.nodes.len() {
+                let n = &self.tree.nodes[id];
+                let Some(q) = n.player else { continue };
+                let na = n.actions.len();
+                self.gto_strategy(id, &mut sigma);
+                if q == villain {
+                    let moves: Vec<Move> = n.actions.iter().map(|a| to_move(a.kind)).collect();
+                    let w: Vec<f32> = (0..H).map(|c| reach[id][c] * combos[c]).collect();
+                    profile::apply(t, &moves, &mut sigma[..na * H], &w, strength);
+                    self.locks[id] = Some(sigma[..na * H].to_vec());
+                }
+                for (a, &child) in n.children.iter().enumerate() {
+                    let mut r = reach[id];
+                    if q == villain {
+                        for c in 0..H {
+                            r[c] *= sigma[a * H + c];
+                        }
+                    }
+                    reach[child] = r;
+                }
+            }
+        }
+        for n in &self.tree.nodes {
+            if n.player == Some(hero) {
+                let len = n.actions.len() * H;
+                self.strat_sum[n.offset..n.offset + len].iter_mut().for_each(|x| *x = 0.0);
+            }
+        }
+        self.exploit = Some(ExploitInfo {
+            hero,
+            tendencies: tendencies.to_vec(),
+            iterations: 0,
+            gto_value: 0.0,
+        });
+        let gv = self.value(hero, true);
+        if let Some(e) = &mut self.exploit {
+            e.gto_value = gv;
+        }
+    }
+
+    pub fn clear_profiles(&mut self) {
+        if let Some(g) = self.gto.take() {
+            self.strat_sum = g;
+        }
+        self.locks = vec![None; self.tree.nodes.len()];
+        self.exploit = None;
     }
 
     /// Expected value (bb/hand) of each seat under the average strategies.
@@ -492,5 +635,32 @@ mod tests {
         let mut sigma = [0f32; MAX_ACTIONS * H];
         s.average_strategy(0, &mut sigma);
         assert!(sigma[label_id("AA")] < 0.001);
+    }
+
+    #[test]
+    fn exploiting_a_station_and_a_nit() {
+        use poker_core::profile::Profile;
+        let mut s = PreflopSolver::new(preset("pushfold-10")).unwrap();
+        s.run(2000);
+        let push = freq(&s, 0, 1);
+        let gto_value = s.value(0, false);
+        // Against a big blind that calls too much, the small blind shoves tighter.
+        let station = Tendency { profile: Profile::CallingStation, intensity: 1.0 };
+        s.apply_profiles(0, &[Tendency::default(), station]);
+        s.run(1500);
+        let tight = freq(&s, 0, 1);
+        assert!(tight < push - 0.02, "{push} -> {tight}");
+        let e = s.exploitability();
+        assert!(e.mbb_per_hand < 2.0, "{e:?}");
+        let info = s.exploit.clone().unwrap();
+        assert!(s.value(0, false) > info.gto_value, "adjusting must gain");
+        // Against a nit it shoves wider.
+        let nit = Tendency { profile: Profile::Nit, intensity: 1.0 };
+        s.apply_profiles(0, &[Tendency::default(), nit]);
+        s.run(1500);
+        assert!(freq(&s, 0, 1) > push + 0.05);
+        s.clear_profiles();
+        assert!((freq(&s, 0, 1) - push).abs() < 1e-6);
+        assert!((s.value(0, false) - gto_value).abs() < 1e-6);
     }
 }

@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/poker-core",
     "crates/preflop",
+    "crates/postflop",
+    "crates/multiway",
     "crates/solver-wasm",
     "crates/cli",
 ]
@@ -15,6 +17,8 @@ repository = "https://github.com/BeastNoah/gto-poker"
 [workspace.dependencies]
 poker-core = { path = "crates/poker-core" }
 preflop = { path = "crates/preflop" }
+postflop = { path = "crates/postflop" }
+multiway = { path = "crates/multiway" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1.10"
