@@ -1,8 +1,23 @@
 # GTO Poker
 
-A game-theory-optimal poker solver: a fast Rust engine (native and WebAssembly) with a web interface for studying the results. It solves preflop for two to six players, postflop spots on the flop, turn or river for two or three players, and adjusts your strategy to the kind of opponents you face.
+[![Tests](https://github.com/BeastNoah/gto-poker/actions/workflows/ci.yml/badge.svg)](https://github.com/BeastNoah/gto-poker/actions/workflows/ci.yml)
+
+A solver for game-theory-optimal poker, written in Rust. It computes Nash equilibrium strategies for heads-up play by counterfactual regret minimization, extends the same methods to games with up to six players, and finds the best response to opponents who play badly in a specific way. The engine runs natively or in the browser through WebAssembly, with a React interface for studying the results.
 
 ![Three-way river: the small blind plays like a maniac, the button's strategy adjusts](docs/screenshot.png)
+
+## At a glance
+
+| Topic | In this project |
+| --- | --- |
+| Equilibrium computation | Discounted CFR, solved to 0.01% of the pot heads-up preflop, with exploitability measured exactly by best response |
+| Monte Carlo methods | External-sampling MCCFR for three to six players, where exact equity tables would be too large |
+| Exact probability | Card removal between all players by combo counting and inclusion–exclusion, checked against brute force |
+| Best response | Opponents locked to a biased strategy, and the expected value gained by exploiting them |
+| Performance | O(n) showdown evaluation, parallel turn and river solving with rayon, SIMD in WebAssembly |
+| Validation | Published equities, a known push/fold equilibrium and a textbook toy game ([results](#checks-it-passes)) |
+
+**Known limits:** preflop pots that see a flop are valued with an equity-realization model, not a full postflop solve. With three or more players, CFR has no equilibrium guarantee, so those results are approximations. The [roadmap](docs/ROADMAP.md) covers both.
 
 ## What it does
 
